@@ -164,15 +164,29 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
   // General L>=2 warp-cooperative path (L=4 any order, or L=2,3 with S>=3, any channels, SOC/NoSOC).
   if constexpr (Layout::tile == 1 && Layout::harmonic_capacity >= 9) {
     if (!backward) {
-      constexpr int kBlock = 128;
-      const int warp_blocks = (count * p.spin_compress * 32 + kBlock - 1) / kBlock;
-      spin_density::descriptors_components_fast<Layout, kBlock><<<warp_blocks, kBlock, 0, stream>>>(
-          layout, count, stride, p.struct_descriptor_dim,
-          p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
-          w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
-          w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
-          m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.descriptors,
-          m.spin_coop_index, m.spin_fwd_terms);
+      if (p.spin_compress == 1) {
+        constexpr int kBlock = 128;
+        const int warp_blocks = (count * 32 + kBlock - 1) / kBlock;
+        spin_density::descriptors_components_fast<Layout, 1, kBlock><<<warp_blocks, kBlock, 0, stream>>>(
+            layout, count, stride, p.struct_descriptor_dim,
+            p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+            w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
+            w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
+            m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.descriptors,
+            m.spin_coop_index, m.spin_fwd_terms);
+      } else {
+        constexpr int kMaxChunk = 2;
+        constexpr int kBlock = 64;
+        const int num_chunks = (p.spin_compress + kMaxChunk - 1) / kMaxChunk;
+        const int warp_blocks = (count * num_chunks * 32 + kBlock - 1) / kBlock;
+        spin_density::descriptors_components_fast<Layout, kMaxChunk, kBlock><<<warp_blocks, kBlock, 0, stream>>>(
+            layout, count, stride, p.struct_descriptor_dim,
+            p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+            w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
+            w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
+            m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.descriptors,
+            m.spin_coop_index, m.spin_fwd_terms);
+      }
     } else if (p.spin_compress == 1) {
       constexpr int kMaxChunk = 1;
       constexpr int kBlock = 128;
