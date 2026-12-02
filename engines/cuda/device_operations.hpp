@@ -259,6 +259,8 @@ struct LammpsDeviceNeighborCache {
   int* cand_counts = nullptr;
   int* cand_slot_major = nullptr;
   int* max_cand_device = nullptr;
+  int* host_overflow_pinned = nullptr;
+  cudaEvent_t type_check_event = nullptr;
   std::size_t atom_capacity = 0;
   int cand_capacity = 0;
   int cached_max_cand = 0;
@@ -270,7 +272,10 @@ struct LammpsDeviceNeighborCache {
 
   void reset();
   void release();
-  void ensure_capacity(std::size_t required_atoms, int required_cand);
+  void ensure_capacity(
+      std::size_t required_atoms,
+      int required_cand,
+      cudaStream_t stream = nullptr);
 };
 
 void stage_lammps_device_neighbors_on_device(
@@ -281,7 +286,7 @@ void stage_lammps_device_neighbors_on_device(
     const int* spin_type_active = nullptr,
     cudaStream_t stream = nullptr,
     LammpsDeviceNeighborCache* cache = nullptr,
-    bool* out_types_reused = nullptr);
+    uint64_t neighbor_build_id = 0);
 
 // Counts are complete even when the slot arrays could only hold a prefix.
 // Callers must rebuild with a larger workspace before consuming the lists.

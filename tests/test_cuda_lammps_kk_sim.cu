@@ -1,14 +1,18 @@
 #include "nep_adapters/api.h"
 #include "nep_adapters/engines/cuda.hpp"
+#include "device_operations.hpp"
 #include "device_workspace.hpp"
+#include "model_protocol.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -762,6 +766,570 @@ bool run_ghost_per_atom_virial_case(NepaModel* model) {
   return ok;
 }
 
+std::string write_two_type_radial_model() {
+  const std::string model_path =
+      (std::filesystem::temp_directory_path() /
+       "cuda_lammps_kk_two_type_radial.nep")
+          .string();
+  std::ofstream out(model_path);
+  out << "nep4 2 C Si\n"
+      << "cutoff 5 1 8 1\n"
+      << "n_max 1 0\n"
+      << "basis_size 2 0\n"
+      << "l_max 0 0 0\n"
+      << "ANN 2 0\n";
+  // dim=2, hidden=2, types=2 -> ANN: (dim+2)*hidden*types + 1 = 17
+  // descriptor: types*types*((n_max_r+1)*(basis_r+1) + (n_max_a+1)*(basis_a+1)) = 4*(6+1) = 28
+  // q_scaler: dim = 2
+  const double values[] = {
+      // Type 0 ANN (8)
+      0.20, -0.10, 0.05, 0.15,
+      0.01, -0.02,
+      0.30, -0.25,
+      // Type 1 ANN (8) — strongly distinct from Type 0
+      -0.45, 0.35, -0.25, -0.40,
+      0.18, -0.14,
+      -0.60, 0.55,
+      // Global bias (1)
+      0.04,
+      // Descriptor radial + angular coefficients (24 + 4 = 28)
+      0.70, -0.15, 0.05, -0.30, 0.20, -0.10,
+      0.40, 0.25, -0.12, 0.18, -0.22, 0.14,
+      -0.35, 0.30, 0.16, -0.12, 0.28, -0.19,
+      0.55, -0.40, 0.22, 0.11, -0.27, 0.31,
+      0.0, 0.0, 0.0, 0.0,
+      // q_scaler (2)
+      0.80, 1.10,
+  };
+  for (double value : values) {
+    out << value << "\n";
+  }
+  return model_path;
+}
+
+bool run_ex_options_and_inplace_type_change_case() {
+  const std::string model_path = write_two_type_radial_model();
+  NepaModel* model = nullptr;
+  if (nepa_load_model("cuda", model_path.c_str(), &model) != NEPA_STATUS_OK ||
+      model == nullptr) {
+    std::cerr << "failed to load two-type model: "
+              << nepa_last_error_message() << "\n";
+    return false;
+  }
+
+  constexpr int nlocal = 2;
+  constexpr int nall = 2;
+  std::vector<int> ilist = {0, 1};
+  std::vector<int> numneigh = {1, 1};
+  std::vector<int> neighbors = {1, 0};
+  std::vector<int> lammps_types_cc = {1, 1};
+  std::vector<int> lammps_types_csi = {1, 2};
+  std::vector<int> type_map = {-1, 0, 1};
+  std::vector<double> positions = {
+      0.0, 0.0, 0.0,
+      1.6, 0.2, -0.1,
+  };
+
+  auto eval_batch = [&](const std::vector<int>& model_types,
+                        double& out_energy,
+                        std::vector<double>& out_forces) -> bool {
+    int atom_counts[] = {2};
+    int atom_offsets[] = {0};
+    double box[] = {
+        12.0, 0.0, 0.0,
+        0.0, 12.0, 0.0,
+        0.0, 0.0, 12.0,
+    };
+    int pbc[] = {1, 1, 1};
+    out_forces.assign(6, 0.0);
+    NepaStructureBatch batch{};
+    batch.num_structures = 1;
+    batch.total_atoms = 2;
+    batch.atom_counts = atom_counts;
+    batch.atom_offsets = atom_offsets;
+    batch.types = model_types.data();
+    batch.positions_aos3 = positions.data();
+    batch.boxes_row_major9 = box;
+    batch.pbc_flags3 = pbc;
+    NepaFindForceResult batch_result{};
+    batch_result.energy_per_structure = &out_energy;
+    batch_result.forces_aos3 = out_forces.data();
+    return nepa_find_force_batch(model, &batch, &batch_result) == NEPA_STATUS_OK;
+  };
+
+  double ref_e_cc = 0.0, ref_e_csi = 0.0;
+  std::vector<double> ref_f_cc, ref_f_csi;
+  if (!eval_batch({0, 0}, ref_e_cc, ref_f_cc) ||
+      !eval_batch({0, 1}, ref_e_csi, ref_f_csi)) {
+    std::cerr << "two-type batch reference failed\n";
+    nepa_free_model(model);
+    return false;
+  }
+  if (std::abs(ref_e_cc - ref_e_csi) < 1.0e-3) {
+    std::cerr << "two-type model energies are unexpectedly degenerate\n";
+    nepa_free_model(model);
+    return false;
+  }
+
+  int* d_ilist = copy_to_device(ilist, "copy ex ilist");
+  int* d_numneigh = copy_to_device(numneigh, "copy ex numneigh");
+  int* d_neighbors = copy_to_device(neighbors, "copy ex neighbors");
+  int* d_types = copy_to_device(lammps_types_cc, "copy ex types");
+  int* d_type_map = copy_to_device(type_map, "copy ex type_map");
+  double* d_positions = copy_to_device(positions, "copy ex positions");
+  double* d_forces = nullptr;
+  double* d_virials = nullptr;
+  double* d_total_potential = nullptr;
+  double* d_total_virial6 = nullptr;
+  check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_forces), 6 * sizeof(double)), "alloc ex forces");
+  check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_virials), 18 * sizeof(double)), "alloc ex virials");
+  check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_total_potential), sizeof(double)), "alloc ex energy");
+  check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_total_virial6), 6 * sizeof(double)), "alloc ex total virial");
+
+  cudaStream_t stream1 = nullptr;
+  cudaStream_t stream2 = nullptr;
+  check_cuda(cudaStreamCreateWithFlags(&stream1, cudaStreamNonBlocking), "create nonblocking stream1");
+  check_cuda(cudaStreamCreateWithFlags(&stream2, cudaStreamNonBlocking), "create nonblocking stream2");
+
+  NepaLammpsDeviceNeighborInput input{};
+  input.nlocal = nlocal;
+  input.nall = nall;
+  input.inum = nlocal;
+  input.max_neighbors = 1;
+  input.neighbor_rows = nlocal;
+  input.numneigh_length = nlocal;
+  input.ilist = d_ilist;
+  input.numneigh = d_numneigh;
+  input.neighbors = d_neighbors;
+  input.neighbor_atom_stride = 1;
+  input.neighbor_slot_stride = 1;
+  input.types = d_types;
+  input.type_map = d_type_map;
+  input.type_map_length = static_cast<int>(type_map.size());
+  input.positions = d_positions;
+  input.position_atom_stride = 3;
+  input.position_component_stride = 1;
+
+  NepaLammpsDeviceNeighborResult result{};
+  result.total_potential = d_total_potential;
+  result.total_virial6 = d_total_virial6;
+  result.forces = d_forces;
+  result.force_atom_stride = 3;
+  result.force_component_stride = 1;
+
+  bool ok = true;
+
+  // 1. Validate struct_size rejection & minimal struct_size acceptance.
+  NepaLammpsDeviceNeighborOptions bad_opts{};
+  bad_opts.struct_size = 0;
+  if (nepa_find_force_lammps_device_neighbors_ex(model, &input, &bad_opts, &result) !=
+      NEPA_STATUS_INVALID_ARGUMENT) {
+    std::cerr << "expected INVALID_ARGUMENT for struct_size=0\n";
+    ok = false;
+  }
+  NepaLammpsDeviceNeighborOptions min_opts{};
+  min_opts.struct_size = sizeof(min_opts.struct_size);
+  if (nepa_find_force_lammps_device_neighbors_ex(model, &input, &min_opts, &result) !=
+      NEPA_STATUS_OK) {
+    std::cerr << "minimal struct_size call failed: " << nepa_last_error_message() << "\n";
+    ok = false;
+  }
+
+  // 2. Prime cache on non-blocking stream1 with build_id=42 and types={C, C}.
+  NepaLammpsDeviceNeighborOptions opts1{};
+  opts1.struct_size = sizeof(opts1);
+  opts1.stream = static_cast<void*>(stream1);
+  opts1.neighbor_build_id = 42;
+  if (nepa_find_force_lammps_device_neighbors_ex(model, &input, &opts1, &result) !=
+      NEPA_STATUS_OK) {
+    std::cerr << "stream1 cache prime failed: " << nepa_last_error_message() << "\n";
+    ok = false;
+  }
+
+  // 3. Mutate d_types IN PLACE to {C, Si} with the SAME neighbor_build_id=42 (cache hit!).
+  check_cuda(
+      cudaMemcpyAsync(
+          d_types,
+          lammps_types_csi.data(),
+          lammps_types_csi.size() * sizeof(int),
+          cudaMemcpyHostToDevice,
+          stream1),
+      "mutate d_types in place");
+  if (nepa_find_force_lammps_device_neighbors_ex(model, &input, &opts1, &result) !=
+      NEPA_STATUS_OK) {
+    std::cerr << "in-place type mutation cache hit failed: "
+              << nepa_last_error_message() << "\n";
+    ok = false;
+  }
+  double got_e = 0.0;
+  std::vector<double> got_f(6, 0.0);
+  check_cuda(
+      cudaMemcpyAsync(&got_e, d_total_potential, sizeof(double), cudaMemcpyDeviceToHost, stream1),
+      "copy mutated energy");
+  check_cuda(
+      cudaMemcpyAsync(got_f.data(), d_forces, 6 * sizeof(double), cudaMemcpyDeviceToHost, stream1),
+      "copy mutated forces");
+  check_cuda(cudaStreamSynchronize(stream1), "sync stream1");
+  if (std::abs(got_e - ref_e_csi) > 1.0e-6) {
+    std::cerr << "in-place type mutation energy mismatch got=" << got_e
+              << " expected=" << ref_e_csi << " (stale_cc=" << ref_e_cc << ")\n";
+    ok = false;
+  }
+  for (int k = 0; k < 6; ++k) {
+    if (std::abs(got_f[k] - ref_f_csi[k]) > 1.0e-6) {
+      std::cerr << "in-place type mutation force mismatch k=" << k
+                << " got=" << got_f[k] << " expected=" << ref_f_csi[k] << "\n";
+      ok = false;
+    }
+  }
+
+  // 3b. Invalid atom types on cache hit (out-of-range and unmapped) must return
+  //     NEPA_STATUS_INVALID_ARGUMENT rather than silently clamping to element 0.
+  const std::vector<int> lammps_types_oob = {1, 99};
+  check_cuda(
+      cudaMemcpyAsync(
+          d_types,
+          lammps_types_oob.data(),
+          lammps_types_oob.size() * sizeof(int),
+          cudaMemcpyHostToDevice,
+          stream1),
+      "mutate d_types to out-of-range");
+  if (nepa_find_force_lammps_device_neighbors_ex(model, &input, &opts1, &result) !=
+      NEPA_STATUS_INVALID_ARGUMENT) {
+    std::cerr << "expected INVALID_ARGUMENT for out-of-range type on cache hit\n";
+    ok = false;
+  }
+  const std::vector<int> lammps_types_unmapped = {1, 0};
+  check_cuda(
+      cudaMemcpyAsync(
+          d_types,
+          lammps_types_unmapped.data(),
+          lammps_types_unmapped.size() * sizeof(int),
+          cudaMemcpyHostToDevice,
+          stream1),
+      "mutate d_types to unmapped");
+  if (nepa_find_force_lammps_device_neighbors_ex(model, &input, &opts1, &result) !=
+      NEPA_STATUS_INVALID_ARGUMENT) {
+    std::cerr << "expected INVALID_ARGUMENT for unmapped type on cache hit\n";
+    ok = false;
+  }
+  check_cuda(
+      cudaMemcpyAsync(
+          d_types,
+          lammps_types_csi.data(),
+          lammps_types_csi.size() * sizeof(int),
+          cudaMemcpyHostToDevice,
+          stream1),
+      "restore d_types to {C, Si}");
+  check_cuda(cudaStreamSynchronize(stream1), "sync stream1 before destroy");
+
+  // 4. Destroy stream1 BEFORE switching to stream2 (verifies model never touches
+  //    caller-destroyed stream handles), run normal + workspace-rebuild calls on
+  //    stream2, then destroy model without caller syncing stream2.
+  check_cuda(cudaStreamDestroy(stream1), "destroy stream1 before reuse");
+  stream1 = nullptr;
+
+  NepaLammpsDeviceNeighborOptions opts2{};
+  opts2.struct_size = sizeof(opts2);
+  opts2.stream = static_cast<void*>(stream2);
+  opts2.neighbor_build_id = 42;
+  if (nepa_find_force_lammps_device_neighbors_ex(model, &input, &opts2, &result) !=
+      NEPA_STATUS_OK) {
+    std::cerr << "stream2 call after stream1 destroy failed: "
+              << nepa_last_error_message() << "\n";
+    ok = false;
+  }
+  result.virials_per_atom9 = d_virials;
+  result.virial_atom_stride = 9;
+  result.virial_component_stride = 1;
+  if (nepa_find_force_lammps_device_neighbors_ex(model, &input, &opts2, &result) !=
+      NEPA_STATUS_OK) {
+    std::cerr << "stream2 workspace rebuild failed: " << nepa_last_error_message() << "\n";
+    ok = false;
+  }
+  nepa_free_model(model);
+  model = nullptr;
+  check_cuda(cudaStreamSynchronize(stream2), "sync stream2 after model free");
+  check_cuda(
+      cudaMemcpy(&got_e, d_total_potential, sizeof(double), cudaMemcpyDeviceToHost),
+      "copy stream2 energy");
+  if (std::abs(got_e - ref_e_csi) > 1.0e-6) {
+    std::cerr << "stream2 rebuild energy mismatch got=" << got_e
+              << " expected=" << ref_e_csi << "\n";
+    ok = false;
+  }
+
+  cudaStreamDestroy(stream2);
+  cudaFree(d_ilist);
+  cudaFree(d_numneigh);
+  cudaFree(d_neighbors);
+  cudaFree(d_types);
+  cudaFree(d_type_map);
+  cudaFree(d_positions);
+  cudaFree(d_forces);
+  cudaFree(d_virials);
+  cudaFree(d_total_potential);
+  cudaFree(d_total_virial6);
+  return ok;
+}
+
+bool run_neighbor_cache_oom_retry_case() {
+  cudaStream_t stream = nullptr;
+  check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create cache stream");
+  std::size_t free_bytes = 0;
+  std::size_t total_bytes = 0;
+  check_cuda(cudaMemGetInfo(&free_bytes, &total_bytes), "query GPU VRAM for OOM test");
+  constexpr int kHugeCand = 1000000000;
+  const std::size_t bytes_per_atom =
+      static_cast<std::size_t>(kHugeCand) * sizeof(int);
+  const std::size_t base_atoms =
+      std::max<std::size_t>(16, (total_bytes / bytes_per_atom) * 2 + 4);
+  bool ok = true;
+  {
+    nep_adapters::cuda_backend::LammpsDeviceNeighborCache cache;
+    cache.ensure_capacity(base_atoms, 8, stream);
+    cache.valid = true;
+    bool threw = false;
+    try {
+      // Request >2x total GPU VRAM when growing cand_slot_major (same atom count).
+      cache.ensure_capacity(base_atoms, kHugeCand, stream);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    const cudaError_t sticky = cudaGetLastError();
+    if (sticky != cudaSuccess) {
+      std::cerr << "neighbor cache OOM left sticky CUDA error: "
+                << cudaGetErrorString(sticky) << "\n";
+      ok = false;
+    }
+    if (!threw) {
+      std::cerr << "expected OOM exception from oversized neighbor cache growth\n";
+      ok = false;
+    }
+    if (cache.cand_slot_major != nullptr || cache.cand_capacity != 0 || cache.valid) {
+      std::cerr << "neighbor cache state not reset after failed growth\n";
+      ok = false;
+    }
+    try {
+      cache.ensure_capacity(base_atoms, 8, stream);
+    } catch (const std::exception& error) {
+      std::cerr << "neighbor cache retry failed: " << error.what() << "\n";
+      ok = false;
+    }
+    if (cache.cand_counts == nullptr || cache.cand_slot_major == nullptr ||
+        cache.atom_capacity < base_atoms || cache.cand_capacity < 8) {
+      std::cerr << "neighbor cache buffers invalid after retry\n";
+      ok = false;
+    }
+  }
+  cudaStreamDestroy(stream);
+  return ok;
+}
+
+std::string write_synthetic_spin_l4_model(
+    const std::string& tag,
+    int spin_order,
+    int spin_soc,
+    int spin_compress) {
+  nep_adapters::cuda_backend::ModelProtocol p{};
+  p.version = 4;
+  p.num_types = 1;
+  p.elements = {"Fe"};
+  p.cutoff_radial = 5.0;
+  p.cutoff_angular = 4.0;
+  p.cutoff_max = 5.0;
+  p.neighbor_capacity_radial = 32;
+  p.neighbor_capacity_angular = 32;
+  p.n_max_radial = 1;
+  p.n_max_angular = 1;
+  p.basis_size_radial = 2;
+  p.basis_size_angular = 2;
+  p.body_channels.l_max_3body = 4;
+  p.hidden_neurons = 4;
+  p.spin_mode = 1;
+  p.spin_basis_size = 2;
+  p.spin_l_max = 4;
+  p.spin_compress = spin_compress;
+  p.spin_order = spin_order;
+  p.spin_soc = spin_soc;
+  p.spin_scaler = 1;
+  p.spin_type_semantics = true;
+  p.spin_dof_type_active = {1};
+  const auto layout = nep_adapters::cuda_backend::make_spin_density_layout(p);
+  const std::size_t struct_dim =
+      static_cast<std::size_t>(p.n_max_radial + 1) +
+      static_cast<std::size_t>(p.n_max_angular + 1) *
+          static_cast<std::size_t>(p.body_channels.channel_count());
+  const std::size_t dim = struct_dim + static_cast<std::size_t>(layout.dimension);
+  const std::size_t ann_count = (dim + 2) * static_cast<std::size_t>(p.hidden_neurons) + 1;
+  const std::size_t ord_desc_count =
+      static_cast<std::size_t>(p.n_max_radial + 1) * (p.basis_size_radial + 1) +
+      static_cast<std::size_t>(p.n_max_angular + 1) * (p.basis_size_angular + 1);
+  const std::size_t spin_param_count = layout.parameter_count(p.n_max_angular + 1);
+  const std::size_t total_params = ann_count + ord_desc_count + spin_param_count;
+
+  const std::string model_path =
+      (std::filesystem::temp_directory_path() /
+       ("cuda_spin_" + tag + ".nep"))
+          .string();
+  std::ofstream out(model_path);
+  out << "nep 1 Fe\n"
+      << "format_version 1\n"
+      << "model nep_spin\n"
+      << "spin_version 1\n"
+      << "cutoff 5 4 32 32\n"
+      << "n_max 1 1\n"
+      << "basis_size 2 2\n"
+      << "l_max 4 0 0\n"
+      << "ann 4 0\n"
+      << "spin_basis_size 2\n"
+      << "spin_l_max 4\n"
+      << "spin_compress " << spin_compress << "\n"
+      << "spin_order " << spin_order << "\n"
+      << "spin_soc " << spin_soc << "\n"
+      << "spin_scaler 1\n"
+      << "spin_type Fe\n"
+      << "spin_cutoff 5\n"
+      << "energy_reference 0\n"
+      << "@ parameters " << total_params << "\n";
+  for (std::size_t i = 0; i < total_params; ++i) {
+    const double v = 0.65 * std::sin(0.37 * static_cast<double>(i + 1)) +
+                     0.35 * std::cos(0.19 * static_cast<double>(i + 1));
+    out << v << "\n";
+  }
+  out << "@ q_scaler " << dim << "\n";
+  for (std::size_t i = 0; i < dim; ++i) {
+    out << (0.65 + 0.01 * static_cast<double>(i % 20)) << "\n";
+  }
+  return model_path;
+}
+
+bool check_spin_l4_shape(const std::string& tag, int spin_order, int spin_soc, int spin_compress) {
+  const std::string model_path =
+      write_synthetic_spin_l4_model(tag, spin_order, spin_soc, spin_compress);
+  NepaModel* model = nullptr;
+  if (nepa_load_model("cuda", model_path.c_str(), &model) != NEPA_STATUS_OK ||
+      model == nullptr) {
+    std::cerr << "failed to load spin " << tag << ": "
+              << nepa_last_error_message() << "\n";
+    return false;
+  }
+
+  std::vector<int> atom_counts = {3};
+  std::vector<int> atom_offsets = {0};
+  std::vector<int> types = {0, 0, 0};
+  std::vector<double> positions = {
+      0.10, -0.20, 0.15,
+      1.85,  0.45, -0.30,
+      0.55,  1.75, 0.90,
+  };
+  std::vector<double> spins = {
+       0.80, -0.35,  0.45,
+      -0.50,  0.75, -0.25,
+       0.30,  0.40, -0.85,
+  };
+  std::vector<double> box = {
+      12.0, 0.0, 0.0,
+      0.0, 12.0, 0.0,
+      0.0, 0.0, 12.0,
+  };
+  std::vector<int> pbc = {1, 1, 1};
+
+  auto eval = [&](const std::vector<double>& pos,
+                  const std::vector<double>& sp,
+                  double& energy,
+                  std::vector<double>& forces,
+                  std::vector<double>& mforces) -> bool {
+    forces.assign(9, 0.0);
+    mforces.assign(9, 0.0);
+    NepaStructureBatch batch{};
+    batch.num_structures = 1;
+    batch.total_atoms = 3;
+    batch.atom_counts = atom_counts.data();
+    batch.atom_offsets = atom_offsets.data();
+    batch.types = types.data();
+    batch.positions_aos3 = pos.data();
+    batch.spins_aos3 = sp.data();
+    batch.boxes_row_major9 = box.data();
+    batch.pbc_flags3 = pbc.data();
+    NepaFindForceResult res{};
+    res.energy_per_structure = &energy;
+    res.forces_aos3 = forces.data();
+    res.mforces_aos3 = mforces.data();
+    return nepa_find_force_batch(model, &batch, &res) == NEPA_STATUS_OK;
+  };
+
+  double e0 = 0.0;
+  std::vector<double> f0, mf0;
+  bool ok = eval(positions, spins, e0, f0, mf0) && std::isfinite(e0);
+  for (double v : f0) ok = ok && std::isfinite(v);
+  for (double v : mf0) ok = ok && std::isfinite(v);
+  constexpr double step = 2.0e-3;
+  double max_f_err = 0.0;
+  double max_mf_err = 0.0;
+  if (ok) {
+    for (std::size_t k = 0; k < positions.size(); ++k) {
+      std::vector<double> p_plus = positions, p_minus = positions;
+      p_plus[k] += step;
+      p_minus[k] -= step;
+      double ep = 0.0, em = 0.0;
+      std::vector<double> fp, mfp, fm, mfm;
+      if (!eval(p_plus, spins, ep, fp, mfp) || !eval(p_minus, spins, em, fm, mfm) ||
+          !std::isfinite(ep) || !std::isfinite(em)) {
+        ok = false;
+        break;
+      }
+      const double fd = (ep - em) / (2.0 * step);
+      const double err = std::abs(fd + f0[k]);
+      if (!std::isfinite(err)) {
+        ok = false;
+        break;
+      }
+      max_f_err = std::max(max_f_err, err);
+    }
+    for (std::size_t k = 0; k < spins.size(); ++k) {
+      std::vector<double> s_plus = spins, s_minus = spins;
+      s_plus[k] += step;
+      s_minus[k] -= step;
+      double ep = 0.0, em = 0.0;
+      std::vector<double> fp, mfp, fm, mfm;
+      if (!eval(positions, s_plus, ep, fp, mfp) || !eval(positions, s_minus, em, fm, mfm) ||
+          !std::isfinite(ep) || !std::isfinite(em)) {
+        ok = false;
+        break;
+      }
+      const double fd = (ep - em) / (2.0 * step);
+      const double err = std::abs(fd + mf0[k]);
+      if (!std::isfinite(err)) {
+        ok = false;
+        break;
+      }
+      max_mf_err = std::max(max_mf_err, err);
+    }
+  }
+  double f_scale = 0.0;
+  for (double v : f0) f_scale = std::max(f_scale, std::abs(v));
+  double mf_scale = 0.0;
+  for (double v : mf0) mf_scale = std::max(mf_scale, std::abs(v));
+  const double f_tol = 3.0e-3 + 1.0e-4 * f_scale;
+  const double mf_tol = 3.0e-3 + 1.0e-4 * mf_scale;
+  if (!ok || !(f_scale > 1.0e-3) || !(mf_scale > 1.0e-3) ||
+      !(max_f_err < f_tol) || !(max_mf_err < mf_tol)) {
+    std::cerr << "spin " << tag << " FD check failed: ok=" << ok
+              << " f_scale=" << f_scale << " mf_scale=" << mf_scale
+              << " max_f_err=" << max_f_err << " max_mf_err=" << max_mf_err << "\n";
+    ok = false;
+  }
+  nepa_free_model(model);
+  return ok;
+}
+
+bool run_spin_l4_low_order_case() {
+  return check_spin_l4_shape("l4s1_nosoc_c1", 1, 0, 1) &&
+         check_spin_l4_shape("l4s2_nosoc_c1", 2, 0, 1) &&
+         check_spin_l4_shape("l4s2_soc_c2", 2, 1, 2);
+}
+
 }  // namespace
 
 int main() {
@@ -855,8 +1423,12 @@ int main() {
   nepa_free_model(model);
   const bool zbl_ok = run_zbl_force_only_case();
   const bool compact_ok = run_compact_device_neighbor_capacity_case();
+  const bool ex_and_type_swap_ok = run_ex_options_and_inplace_type_change_case();
+  const bool cache_oom_retry_ok = run_neighbor_cache_oom_retry_case();
+  const bool spin_l4_low_order_ok = run_spin_l4_low_order_case();
   return legacy_ok && nolegacy_ok && legacy_after_nolegacy_ok &&
-          ghost_virial_ok && zbl_ok && compact_ok ?
+          ghost_virial_ok && zbl_ok && compact_ok &&
+          ex_and_type_swap_ok && cache_oom_retry_ok && spin_l4_low_order_ok ?
       EXIT_SUCCESS :
       EXIT_FAILURE;
 }

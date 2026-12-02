@@ -66,6 +66,8 @@ class PairNEPAdaptersCUDA : public PairNEPAdaptersCommon
   int d_type_map_length_ = 0;
   bool reverse_per_atom_virial_ = false;
   std::uint64_t neighbor_generation_ = 1;
+  std::int64_t last_neighbor_ncalls_ = -1;
+  std::int64_t last_neighbor_lastcall_ = -1;
 #else
  private:
 #endif

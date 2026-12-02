@@ -109,6 +109,15 @@ __host__ __device__ constexpr int harmonics_to_max_l() {
   else return 4;
 }
 
+template<int SpinCap>
+__host__ __device__ constexpr int spin_capacity_to_max_l() {
+  if constexpr (SpinCap < 4) return 0;
+  else if constexpr (SpinCap < 9) return 1;
+  else if constexpr (SpinCap < 16) return 2;
+  else if constexpr (SpinCap < 25) return 3;
+  else return 4;
+}
+
 template<class Layout, bool NeedDeriv = true>
 __device__ __forceinline__ void spherical(Layout, const float* x, Value* y) {
   constexpr int kMaxL = harmonics_to_max_l<Layout::harmonic_capacity>();
@@ -1252,6 +1261,11 @@ static __global__ void forces_components(
   constexpr int width = 32, groups = BlockSize / width;
   constexpr int harmonics = Layout::harmonic_capacity, spin_capacity = Layout::spin_capacity;
   constexpr int kMaxL = harmonics_to_max_l<harmonics>();
+  constexpr int kSpinCapMaxL = spin_capacity_to_max_l<spin_capacity>();
+  constexpr int kMaxSpinL = (kMaxL < kSpinCapMaxL) ? kMaxL : kSpinCapMaxL;
+  static_assert(
+      (kMaxSpinL + 1) * (kMaxSpinL + 1) <= spin_capacity,
+      "spin harmonic buffer too small for kMaxSpinL");
   constexpr int B = 16;
   constexpr int E = 4;
   constexpr bool kSharedPull = (MaxChunk > 1 && Layout::component_capacity <= 128);
@@ -1297,7 +1311,7 @@ static __global__ void forces_components(
   if (lane == 0) {
     float si[3];
     read_spin(n, i, type, active, spins, si);
-    spherical_with_deriv_fast<kMaxL>(si, state.setup.center);
+    spherical_with_deriv_fast<kMaxSpinL>(si, state.setup.center);
     expand_primitives_deriv_inplace(v, si, state.setup.center);
   }
   __syncwarp(mask);
@@ -1518,11 +1532,20 @@ static __global__ void forces_components(
       const bool do_y = lane < sub;
       const bool do_phi =
           (lane >= E && lane < E + sub) && (state.run.valid_act[e0 + (lane - E)] != 0);
-      if (do_y || do_phi) {
-        const int id = do_y ? lane : (lane - E);
-        const float* vec = do_y ? state.run.u[e0 + id] : state.run.sj[e0 + id];
-        Value* dst = do_y ? state.run.y[id] : state.run.phi[id];
-        spherical_with_deriv_fast<kMaxL>(vec, dst);
+      if constexpr (kMaxSpinL == kMaxL) {
+        if (do_y || do_phi) {
+          const int id = do_y ? lane : (lane - E);
+          const float* vec = do_y ? state.run.u[e0 + id] : state.run.sj[e0 + id];
+          Value* dst = do_y ? state.run.y[id] : state.run.phi[id];
+          spherical_with_deriv_fast<kMaxL>(vec, dst);
+        }
+      } else {
+        if (do_y) {
+          spherical_with_deriv_fast<kMaxL>(state.run.u[e0 + lane], state.run.y[lane]);
+        } else if (do_phi) {
+          const int id = lane - E;
+          spherical_with_deriv_fast<kMaxSpinL>(state.run.sj[e0 + id], state.run.phi[id]);
+        }
       }
       if (do_phi) {
         const int id = lane - E;
@@ -3195,6 +3218,11 @@ static __global__ void descriptors_components_fast(
   constexpr int G = Layout::harmonic_capacity;
   constexpr int P = Layout::spin_capacity;
   constexpr int kMaxL = harmonics_to_max_l<G>();
+  constexpr int kSpinCapMaxL = spin_capacity_to_max_l<P>();
+  constexpr int kMaxSpinL = (kMaxL < kSpinCapMaxL) ? kMaxL : kSpinCapMaxL;
+  static_assert(
+      (kMaxSpinL + 1) * (kMaxSpinL + 1) <= P,
+      "spin harmonic buffer too small for kMaxSpinL");
   constexpr int B = 8;
   struct State {
     union {
@@ -3273,11 +3301,20 @@ static __global__ void descriptors_components_fast(
 
     const bool do_y = lane < valid_count;
     const bool do_phi = (lane >= B && lane < B + valid_count) && (state.batch.act[lane - B] != 0);
-    if (do_y || do_phi) {
-      const int id = do_y ? lane : (lane - B);
-      const float* vec = do_y ? state.batch.u[id] : state.batch.sj[id];
-      float* dst = do_y ? state.batch.y[id] : state.batch.phi[id];
-      spherical_values_fast<kMaxL>(vec, dst);
+    if constexpr (kMaxSpinL == kMaxL) {
+      if (do_y || do_phi) {
+        const int id = do_y ? lane : (lane - B);
+        const float* vec = do_y ? state.batch.u[id] : state.batch.sj[id];
+        float* dst = do_y ? state.batch.y[id] : state.batch.phi[id];
+        spherical_values_fast<kMaxL>(vec, dst);
+      }
+    } else {
+      if (do_y) {
+        spherical_values_fast<kMaxL>(state.batch.u[lane], state.batch.y[lane]);
+      } else if (do_phi) {
+        const int id = lane - B;
+        spherical_values_fast<kMaxSpinL>(state.batch.sj[id], state.batch.phi[id]);
+      }
     }
     if (do_phi) {
       const int id = lane - B;
@@ -3312,7 +3349,7 @@ static __global__ void descriptors_components_fast(
   if (lane == 0) {
     float si[3];
     read_spin(n, i, type, active, spins, si);
-    spherical_values_fast<kMaxL>(si, state.out.phi_i);
+    spherical_values_fast<kMaxSpinL>(si, state.out.phi_i);
     expand_primitives_values_inplace(v, si, state.out.phi_i);
     if (c_base == 0) {
       int column = structural_dim;

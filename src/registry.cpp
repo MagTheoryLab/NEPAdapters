@@ -435,6 +435,31 @@ NepaStatus nepa_find_force_lammps_device_neighbors(
   }
 }
 
+NepaStatus nepa_find_force_lammps_device_neighbors_ex(
+    NepaModel* model,
+    const NepaLammpsDeviceNeighborInput* input,
+    const NepaLammpsDeviceNeighborOptions* options,
+    NepaLammpsDeviceNeighborResult* result) {
+  nep_adapters::clear_last_error();
+  if (model == nullptr || input == nullptr || result == nullptr) {
+    return NEPA_STATUS_INVALID_ARGUMENT;
+  }
+  if (options != nullptr &&
+      options->struct_size < sizeof(options->struct_size)) {
+    nep_adapters::set_last_error(
+        "invalid device LAMMPS neighbor options struct_size");
+    return NEPA_STATUS_INVALID_ARGUMENT;
+  }
+
+  try {
+    return model->impl->find_force_lammps_device_neighbors_ex(
+        *input, options, *result);
+  } catch (const std::exception& error) {
+    nep_adapters::set_last_error(error.what());
+    return NEPA_STATUS_RUNTIME_ERROR;
+  }
+}
+
 NepaStatus nepa_cancel_model(NepaModel* model) {
   nep_adapters::clear_last_error();
   if (model == nullptr) {

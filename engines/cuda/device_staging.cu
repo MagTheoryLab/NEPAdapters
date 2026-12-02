@@ -24,6 +24,7 @@ constexpr int kLammpsOverflowRadialCapacity = 1 << 5;
 constexpr int kLammpsOverflowAngularCapacity = 1 << 6;
 void check_cuda(cudaError_t status, const char* action) {
   if (status != cudaSuccess) {
+    (void)cudaGetLastError();
     throw std::runtime_error(
         std::string(action) + ": " + cudaGetErrorString(status));
   }
@@ -212,6 +213,7 @@ __global__ void stage_lammps_device_types(
     const int* lammps_types,
     const int* type_map,
     int type_map_length,
+    int num_model_types,
     int* mapped_types,
     int* overflow) {
   const int atom = blockIdx.x * blockDim.x + threadIdx.x;
@@ -220,13 +222,17 @@ __global__ void stage_lammps_device_types(
   }
   const int lammps_type = lammps_types[atom];
   if (lammps_type < 0 || lammps_type >= type_map_length) {
-    atomicOr(overflow, kLammpsOverflowTypeRange);
+    if (overflow != nullptr) {
+      atomicOr(overflow, kLammpsOverflowTypeRange);
+    }
     mapped_types[atom] = 0;
     return;
   }
   const int mapped_type = type_map[lammps_type];
-  if (mapped_type < 0) {
-    atomicOr(overflow, kLammpsOverflowTypeMap);
+  if (mapped_type < 0 || mapped_type >= num_model_types) {
+    if (overflow != nullptr) {
+      atomicOr(overflow, kLammpsOverflowTypeMap);
+    }
     mapped_types[atom] = 0;
     return;
   }
@@ -1132,6 +1138,14 @@ void LammpsDeviceNeighborCache::release() {
     cudaFree(max_cand_device);
     max_cand_device = nullptr;
   }
+  if (host_overflow_pinned != nullptr) {
+    cudaFreeHost(host_overflow_pinned);
+    host_overflow_pinned = nullptr;
+  }
+  if (type_check_event != nullptr) {
+    cudaEventDestroy(type_check_event);
+    type_check_event = nullptr;
+  }
   atom_capacity = 0;
   cand_capacity = 0;
   reset();
@@ -1139,14 +1153,43 @@ void LammpsDeviceNeighborCache::release() {
 
 void LammpsDeviceNeighborCache::ensure_capacity(
     std::size_t required_atoms,
-    int required_cand) {
+    int required_cand,
+    cudaStream_t stream) {
   const int target_cand = std::max(1, required_cand);
   if (max_cand_device == nullptr) {
     check_cuda(
         cudaMalloc(reinterpret_cast<void**>(&max_cand_device), sizeof(int)),
         "allocate candidate max buffer");
   }
-  if (required_atoms > atom_capacity) {
+  if (host_overflow_pinned == nullptr) {
+    check_cuda(
+        cudaHostAlloc(
+            reinterpret_cast<void**>(&host_overflow_pinned),
+            3 * sizeof(int),
+            cudaHostAllocDefault),
+        "allocate pinned neighbor overflow buffer");
+  }
+  if (type_check_event == nullptr) {
+    check_cuda(
+        cudaEventCreateWithFlags(&type_check_event, cudaEventDisableTiming),
+        "create neighbor type check event");
+  }
+  const bool need_atoms =
+      cand_counts == nullptr || required_atoms > atom_capacity;
+  const bool need_cand =
+      need_atoms || cand_slot_major == nullptr || target_cand > cand_capacity;
+  if (!need_atoms && !need_cand) {
+    return;
+  }
+
+  valid = false;
+  if (cand_counts != nullptr || cand_slot_major != nullptr) {
+    check_cuda(
+        cudaStreamSynchronize(stream),
+        "synchronize stream before resizing neighbor cache");
+  }
+
+  if (need_atoms) {
     if (cand_counts != nullptr) {
       cudaFree(cand_counts);
       cand_counts = nullptr;
@@ -1155,41 +1198,79 @@ void LammpsDeviceNeighborCache::ensure_capacity(
       cudaFree(cand_slot_major);
       cand_slot_major = nullptr;
     }
+    atom_capacity = 0;
+    cand_capacity = 0;
+
     const int padded_cand = target_cand + 16;
     check_cuda(
         cudaMalloc(
             reinterpret_cast<void**>(&cand_counts),
             required_atoms * sizeof(int)),
         "allocate cached candidate counts");
-    check_cuda(
-        cudaMalloc(
-            reinterpret_cast<void**>(&cand_slot_major),
-            required_atoms * static_cast<std::size_t>(padded_cand) *
-                sizeof(int)),
-        "allocate cached candidate slot-major neighbors");
     atom_capacity = required_atoms;
-    cand_capacity = padded_cand;
-    valid = false;
-    return;
-  }
-  if (target_cand > cand_capacity) {
-    if (cand_slot_major != nullptr) {
-      cudaFree(cand_slot_major);
-      cand_slot_major = nullptr;
-    }
-    const int padded_cand = target_cand + 16;
     check_cuda(
         cudaMalloc(
             reinterpret_cast<void**>(&cand_slot_major),
             atom_capacity * static_cast<std::size_t>(padded_cand) *
                 sizeof(int)),
-        "grow cached candidate slot-major neighbors");
+        "allocate cached candidate slot-major neighbors");
     cand_capacity = padded_cand;
-    valid = false;
+    return;
   }
+
+  if (cand_slot_major != nullptr) {
+    cudaFree(cand_slot_major);
+    cand_slot_major = nullptr;
+  }
+  cand_capacity = 0;
+
+  const int padded_cand = target_cand + 16;
+  check_cuda(
+      cudaMalloc(
+          reinterpret_cast<void**>(&cand_slot_major),
+          atom_capacity * static_cast<std::size_t>(padded_cand) *
+              sizeof(int)),
+      "grow cached candidate slot-major neighbors");
+  cand_capacity = padded_cand;
 }
 
 namespace {
+
+void throw_lammps_overflow_error(
+    const ModelProtocol& protocol,
+    const int host_overflow[3]) {
+  std::string message = "invalid device LAMMPS neighbor input:";
+  if ((host_overflow[0] & kLammpsOverflowTypeRange) != 0) {
+    message += " type out of range";
+  }
+  if ((host_overflow[0] & kLammpsOverflowTypeMap) != 0) {
+    message += " unmapped type";
+  }
+  if ((host_overflow[0] & kLammpsOverflowActiveAtom) != 0) {
+    message += " active atom index out of range";
+  }
+  if ((host_overflow[0] & kLammpsOverflowInputRowCount) != 0) {
+    message += " input row count out of range";
+  }
+  if ((host_overflow[0] & kLammpsOverflowNeighborIndex) != 0) {
+    message += " neighbor index out of range";
+  }
+  if ((host_overflow[0] & kLammpsOverflowRadialCapacity) != 0) {
+    message += " radial neighbor count exceeds workspace capacity";
+  }
+  if ((host_overflow[0] & kLammpsOverflowAngularCapacity) != 0) {
+    message += " angular neighbor count exceeds workspace capacity";
+  }
+  message += " max_radial=" + std::to_string(host_overflow[1]);
+  message += " max_angular=" + std::to_string(host_overflow[2]);
+  message += " capacity_radial=" +
+      std::to_string(protocol.neighbor_capacity_radial);
+  message += " capacity_angular=" +
+      std::to_string(protocol.neighbor_capacity_angular);
+  message += " cutoff_radial=" + std::to_string(protocol.cutoff_radial);
+  message += " cutoff_angular=" + std::to_string(protocol.cutoff_angular);
+  throw std::invalid_argument(message);
+}
 
 void check_lammps_overflow_from_device(
     const ModelProtocol& protocol,
@@ -1208,37 +1289,7 @@ void check_lammps_overflow_from_device(
       cudaStreamSynchronize(stream),
       "synchronize device LAMMPS staging overflow");
   if (host_overflow[0] != 0) {
-    std::string message = "invalid device LAMMPS neighbor input:";
-    if ((host_overflow[0] & kLammpsOverflowTypeRange) != 0) {
-      message += " type out of range";
-    }
-    if ((host_overflow[0] & kLammpsOverflowTypeMap) != 0) {
-      message += " unmapped type";
-    }
-    if ((host_overflow[0] & kLammpsOverflowActiveAtom) != 0) {
-      message += " active atom index out of range";
-    }
-    if ((host_overflow[0] & kLammpsOverflowInputRowCount) != 0) {
-      message += " input row count out of range";
-    }
-    if ((host_overflow[0] & kLammpsOverflowNeighborIndex) != 0) {
-      message += " neighbor index out of range";
-    }
-    if ((host_overflow[0] & kLammpsOverflowRadialCapacity) != 0) {
-      message += " radial neighbor count exceeds workspace capacity";
-    }
-    if ((host_overflow[0] & kLammpsOverflowAngularCapacity) != 0) {
-      message += " angular neighbor count exceeds workspace capacity";
-    }
-    message += " max_radial=" + std::to_string(host_overflow[1]);
-    message += " max_angular=" + std::to_string(host_overflow[2]);
-    message += " capacity_radial=" +
-        std::to_string(protocol.neighbor_capacity_radial);
-    message += " capacity_angular=" +
-        std::to_string(protocol.neighbor_capacity_angular);
-    message += " cutoff_radial=" + std::to_string(protocol.cutoff_radial);
-    message += " cutoff_angular=" + std::to_string(protocol.cutoff_angular);
-    throw std::invalid_argument(message);
+    throw_lammps_overflow_error(protocol, host_overflow);
   }
 }
 
@@ -1252,10 +1303,7 @@ void stage_lammps_device_neighbors_on_device(
     const int* spin_type_active,
     cudaStream_t stream,
     LammpsDeviceNeighborCache* cache,
-    bool* out_types_reused) {
-  if (out_types_reused != nullptr) {
-    *out_types_reused = false;
-  }
+    uint64_t neighbor_build_id) {
   require_argument(input.nlocal >= 0, "negative nlocal");
   require_argument(input.nall >= input.nlocal, "nall must be at least nlocal");
   require_argument(input.inum > 0, "device LAMMPS input must have active atoms");
@@ -1304,11 +1352,11 @@ void stage_lammps_device_neighbors_on_device(
             "workspace missing angular neighbors");
   }
 
-  const bool use_cache = cache != nullptr && input.neighbor_build_id != 0;
+  const bool use_cache = cache != nullptr && neighbor_build_id != 0;
   const bool cache_hit =
       use_cache &&
       cache->valid &&
-      cache->build_id == input.neighbor_build_id &&
+      cache->build_id == neighbor_build_id &&
       cache->nlocal == input.nlocal &&
       cache->nall == input.nall &&
       cache->inum == input.inum &&
@@ -1333,11 +1381,50 @@ void stage_lammps_device_neighbors_on_device(
       protocol.cutoff_angular * protocol.cutoff_angular;
 
   if (cache_hit) {
-    if (input.type_map == nullptr) {
-      workspace.override_types(const_cast<int*>(input.types));
+    const bool need_filter_overflow_check =
+        cache->cached_max_cand > protocol.neighbor_capacity_radial ||
+        (stage_angular &&
+         cache->cached_max_cand > protocol.neighbor_capacity_angular);
+    const bool check_types_only =
+        input.type_map != nullptr && !need_filter_overflow_check;
+    if (need_filter_overflow_check) {
+      check_cuda(
+          cudaMemsetAsync(view.neighbor_overflow, 0, 3 * sizeof(int), stream),
+          "zero device LAMMPS cached filter overflow");
+    } else if (check_types_only) {
+      check_cuda(
+          cudaMemsetAsync(view.neighbor_overflow, 0, sizeof(int), stream),
+          "zero device LAMMPS cached type overflow");
     }
-    if (out_types_reused != nullptr) {
-      *out_types_reused = true;
+
+    if (input.type_map != nullptr) {
+      require_argument(
+          input.type_map_length > 0,
+          "invalid device LAMMPS type map length");
+      stage_lammps_device_types<<<atom_blocks, kBlockSize, 0, stream>>>(
+          input.nall,
+          input.types,
+          input.type_map,
+          input.type_map_length,
+          protocol.num_types,
+          view.types,
+          view.neighbor_overflow);
+      check_cuda(cudaGetLastError(), "stage device LAMMPS types");
+      if (check_types_only) {
+        check_cuda(
+            cudaMemcpyAsync(
+                cache->host_overflow_pinned,
+                view.neighbor_overflow,
+                sizeof(int),
+                cudaMemcpyDeviceToHost,
+                stream),
+            "copy device LAMMPS type overflow");
+        check_cuda(
+            cudaEventRecord(cache->type_check_event, stream),
+            "record device LAMMPS type overflow event");
+      }
+    } else {
+      workspace.override_types(const_cast<int*>(input.types));
     }
 
     if (input.position_atom_stride == 1 &&
@@ -1373,15 +1460,6 @@ void stage_lammps_device_neighbors_on_device(
       check_cuda(cudaGetLastError(), "stage device LAMMPS spins");
     }
 
-    const bool need_filter_overflow_check =
-        cache->cached_max_cand > protocol.neighbor_capacity_radial ||
-        (stage_angular &&
-         cache->cached_max_cand > protocol.neighbor_capacity_angular);
-    if (need_filter_overflow_check) {
-      check_cuda(
-          cudaMemsetAsync(view.neighbor_overflow, 0, 3 * sizeof(int), stream),
-          "zero device LAMMPS cached filter overflow");
-    }
     const int filter_blocks =
         (input.inum + kCacheFilterWarpsPerBlock - 1) / kCacheFilterWarpsPerBlock;
     const std::size_t filter_tile_ints =
@@ -1419,11 +1497,21 @@ void stage_lammps_device_neighbors_on_device(
     check_cuda(cudaGetLastError(), "filter cached device LAMMPS neighbors");
     if (need_filter_overflow_check) {
       check_lammps_overflow_from_device(protocol, view, stream);
+    } else if (check_types_only) {
+      check_cuda(
+          cudaEventSynchronize(cache->type_check_event),
+          "synchronize device LAMMPS type overflow");
+      if (cache->host_overflow_pinned[0] != 0) {
+        const int host_overflow[3] = {cache->host_overflow_pinned[0], 0, 0};
+        cudaStreamSynchronize(stream);
+        throw_lammps_overflow_error(protocol, host_overflow);
+      }
     }
     return;
   }
 
-  const bool do_overflow_check = check_overflow || use_cache;
+  const bool do_overflow_check =
+      check_overflow || use_cache || input.type_map != nullptr;
   if (do_overflow_check) {
     check_cuda(
         cudaMemsetAsync(view.neighbor_overflow, 0, 3 * sizeof(int), stream),
@@ -1439,6 +1527,7 @@ void stage_lammps_device_neighbors_on_device(
         input.types,
         input.type_map,
         input.type_map_length,
+        protocol.num_types,
         view.types,
         view.neighbor_overflow);
     check_cuda(cudaGetLastError(), "stage device LAMMPS types");
@@ -1480,7 +1569,7 @@ void stage_lammps_device_neighbors_on_device(
 
   if (use_cache) {
     cache->reset();
-    cache->ensure_capacity(view.atom_capacity, 1);
+    cache->ensure_capacity(view.atom_capacity, 1, stream);
     check_cuda(
         cudaMemsetAsync(cache->max_cand_device, 0, sizeof(int), stream),
         "zero device LAMMPS max candidate");
@@ -1509,7 +1598,7 @@ void stage_lammps_device_neighbors_on_device(
         "copy device LAMMPS max candidate");
     check_lammps_overflow_from_device(protocol, view, stream);
 
-    cache->ensure_capacity(view.atom_capacity, host_max_cand);
+    cache->ensure_capacity(view.atom_capacity, host_max_cand, stream);
     constexpr int kBuildBlock = 128;
     const int build_blocks = (input.inum + kBuildBlock - 1) / kBuildBlock;
     build_cached_lammps_candidates<<<build_blocks, kBuildBlock, 0, stream>>>(
@@ -1567,7 +1656,7 @@ void stage_lammps_device_neighbors_on_device(
     check_cuda(cudaGetLastError(), "filter rebuilt cached device LAMMPS neighbors");
     check_lammps_overflow_from_device(protocol, view, stream);
 
-    cache->build_id = input.neighbor_build_id;
+    cache->build_id = neighbor_build_id;
     cache->nlocal = input.nlocal;
     cache->nall = input.nall;
     cache->inum = input.inum;
@@ -1628,7 +1717,7 @@ void stage_lammps_device_neighbors_on_device(
       view.neighbor_overflow);
   check_cuda(cudaGetLastError(), "stage device LAMMPS neighbors");
 
-  if (!check_overflow) {
+  if (!do_overflow_check) {
     return;
   }
   check_lammps_overflow_from_device(protocol, view, stream);

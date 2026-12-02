@@ -4,8 +4,9 @@
 #include "nep_adapters/capability.hpp"
 #include "nep_adapters/views.hpp"
 
-#include <memory>
 #include <atomic>
+#include <cstddef>
+#include <memory>
 #include <string>
 
 namespace nep_adapters {
@@ -115,6 +116,28 @@ class Model {
     (void)input;
     (void)result;
     return NEPA_STATUS_UNSUPPORTED;
+  }
+
+  virtual NepaStatus find_force_lammps_device_neighbors_ex(
+      const NepaLammpsDeviceNeighborInput& input,
+      const NepaLammpsDeviceNeighborOptions* options,
+      NepaLammpsDeviceNeighborResult& result) {
+    if (options != nullptr) {
+      const bool has_stream =
+          options->struct_size >=
+              offsetof(NepaLammpsDeviceNeighborOptions, stream) +
+                  sizeof(options->stream) &&
+          options->stream != nullptr;
+      const bool has_build_id =
+          options->struct_size >=
+              offsetof(NepaLammpsDeviceNeighborOptions, neighbor_build_id) +
+                  sizeof(options->neighbor_build_id) &&
+          options->neighbor_build_id != 0;
+      if (has_stream || has_build_id) {
+        return NEPA_STATUS_UNSUPPORTED;
+      }
+    }
+    return find_force_lammps_device_neighbors(input, result);
   }
 
  private:

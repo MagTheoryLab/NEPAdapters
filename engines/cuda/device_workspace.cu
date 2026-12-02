@@ -11,6 +11,7 @@ namespace {
 
 void check_cuda(cudaError_t status, const char* action) {
   if (status != cudaSuccess) {
+    (void)cudaGetLastError();
     throw std::runtime_error(
         std::string(action) + ": " + cudaGetErrorString(status));
   }
@@ -134,6 +135,7 @@ DeviceWorkspace::DeviceWorkspace(const WorkspacePlan& plan) {
   view_.structure_capacity = plan.structure_capacity;
   summary_.array_count = plan.arrays.size();
 
+  bool used_async_alloc = false;
   try {
     allocations_.reserve(plan.arrays.size());
     for (const DeviceArrayPlan& array : plan.arrays) {
@@ -147,6 +149,7 @@ DeviceWorkspace::DeviceWorkspace(const WorkspacePlan& plan) {
         cudaError_t status = cudaMallocAsync(&allocation.device, bytes, 0);
         if (status == cudaSuccess) {
           allocation.async_allocated = true;
+          used_async_alloc = true;
         } else {
           cudaGetLastError();
           check_cuda(cudaMalloc(&allocation.device, bytes), array.name.c_str());
@@ -155,6 +158,12 @@ DeviceWorkspace::DeviceWorkspace(const WorkspacePlan& plan) {
       }
       set_view_pointer(view_, allocation.name, allocation.device);
       allocations_.push_back(std::move(allocation));
+    }
+    if (used_async_alloc) {
+      // Make stream-0 async allocations visible to non-blocking streams before use.
+      check_cuda(
+          cudaStreamSynchronize(0),
+          "synchronize async workspace allocation");
     }
   } catch (...) {
     release();
