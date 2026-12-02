@@ -204,6 +204,12 @@ typedef struct NepaLammpsDeviceNeighborInput {
   const double* spins;
   int spin_atom_stride;
   int spin_component_stride;
+  /* Optional backend stream handle (e.g. cudaStream_t cast to void*).
+     Null uses the backend default stream. */
+  void* stream;
+  /* Optional caller-maintained monotonically increasing neighbor-list
+     generation id. Zero disables cross-step neighbor caching. */
+  uint64_t neighbor_build_id;
 } NepaLammpsDeviceNeighborInput;
 
 typedef struct NepaLammpsDeviceNeighborResult {

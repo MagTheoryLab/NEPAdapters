@@ -75,6 +75,9 @@ struct DeviceModelUploadSummary {
 struct DeviceModelView {
   spin_density::View spin_layout{};
   const int* spin_reverse_index = nullptr;
+  const int* spin_coop_index = nullptr;
+  const spin_density::CompactTerm* spin_rev_terms = nullptr;
+  const spin_density::CompactTerm* spin_fwd_terms = nullptr;
   const float* spin_radial_coefficients = nullptr;
   const float* ann_type_major = nullptr;
   const float* ann_type_major_qscaled = nullptr;

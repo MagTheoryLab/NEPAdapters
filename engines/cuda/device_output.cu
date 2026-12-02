@@ -102,6 +102,10 @@ __global__ void write_lammps_forces(
     double* forces,
     int force_atom_stride,
     int force_component_stride,
+    const double* mforce_soa3,
+    double* mforces,
+    int mforce_atom_stride,
+    int mforce_component_stride,
     const int* types,
     const int* spin_dof_type_active) {
   const int atom = blockIdx.x * blockDim.x + threadIdx.x;
@@ -109,17 +113,25 @@ __global__ void write_lammps_forces(
     return;
   }
 
-  if (spin_dof_type_active && !spin_dof_type_active[types[atom]]) {
-    for (int k = 0; k < 3; ++k) {
-      forces[atom * force_atom_stride + k * force_component_stride] = 0.0;
-    }
-    return;
-  }
   forces[atom * force_atom_stride] = force_soa3[atom];
   forces[atom * force_atom_stride + force_component_stride] =
       force_soa3[atom_stride + atom];
   forces[atom * force_atom_stride + 2 * force_component_stride] =
       force_soa3[2 * atom_stride + atom];
+
+  if (mforces != nullptr) {
+    if (spin_dof_type_active && !spin_dof_type_active[types[atom]]) {
+      mforces[atom * mforce_atom_stride] = 0.0;
+      mforces[atom * mforce_atom_stride + mforce_component_stride] = 0.0;
+      mforces[atom * mforce_atom_stride + 2 * mforce_component_stride] = 0.0;
+    } else {
+      mforces[atom * mforce_atom_stride] = mforce_soa3[atom];
+      mforces[atom * mforce_atom_stride + mforce_component_stride] =
+          mforce_soa3[atom_stride + atom];
+      mforces[atom * mforce_atom_stride + 2 * mforce_component_stride] =
+          mforce_soa3[2 * atom_stride + atom];
+    }
+  }
 }
 
 __global__ void reduce_lammps_partial_sums(
@@ -340,7 +352,8 @@ void prepare_batched_outputs(
 
 void prepare_lammps_per_atom_virial_sink(
     int atom_count,
-    DeviceWorkspace& workspace) {
+    DeviceWorkspace& workspace,
+    cudaStream_t stream) {
   require(atom_count >= 0, "atom_count must be non-negative");
   const DeviceWorkspaceView view = workspace.view();
   require(static_cast<std::size_t>(atom_count) <= view.atom_capacity,
@@ -348,10 +361,11 @@ void prepare_lammps_per_atom_virial_sink(
   require(view.per_atom_virial_float_soa9 != nullptr,
           "workspace missing per-atom virial sink");
   check_cuda(
-      cudaMemset(
+      cudaMemsetAsync(
           view.per_atom_virial_float_soa9,
           0,
-          9 * view.atom_capacity * sizeof(float)),
+          9 * view.atom_capacity * sizeof(float),
+          stream),
       "clear per-atom virial sink");
 }
 
@@ -359,7 +373,8 @@ void write_lammps_device_outputs(
     const NepaLammpsDeviceNeighborInput& input,
     const NepaLammpsDeviceNeighborResult& result,
     DeviceWorkspace& workspace,
-    const int* spin_dof_type_active) {
+    const int* spin_dof_type_active,
+    cudaStream_t stream) {
   require(input.nlocal >= 0, "negative nlocal");
   require(input.nall >= input.nlocal, "nall must be at least nlocal");
   const bool write_totals =
@@ -410,30 +425,22 @@ void write_lammps_device_outputs(
 
   const int force_blocks = (input.nall + kThreads - 1) / kThreads;
   if (force_blocks > 0) {
-    write_lammps_forces<<<force_blocks, kThreads>>>(
+    // Ghost contributions are returned for LAMMPS reverse communication too.
+    // Mask every output atom for mforces, not only local descriptor centers.
+    write_lammps_forces<<<force_blocks, kThreads, 0, stream>>>(
         input.nall,
         static_cast<int>(view.atom_capacity),
         view.force_soa3,
         result.forces,
         result.force_atom_stride,
         result.force_component_stride,
-        nullptr,
-        nullptr);
+        result.mforces != nullptr ? view.mforce_soa3 : nullptr,
+        result.mforces,
+        result.mforce_atom_stride,
+        result.mforce_component_stride,
+        result.mforces != nullptr ? view.types : nullptr,
+        result.mforces != nullptr ? spin_dof_type_active : nullptr);
     check_cuda(cudaGetLastError(), "write device LAMMPS forces");
-    if (result.mforces != nullptr) {
-      // Ghost contributions are returned for LAMMPS reverse communication too.
-      // Mask every output atom, not only the local descriptor centers.
-      write_lammps_forces<<<force_blocks, kThreads>>>(
-          input.nall,
-          static_cast<int>(view.atom_capacity),
-          view.mforce_soa3,
-          result.mforces,
-          result.mforce_atom_stride,
-          result.mforce_component_stride,
-          view.types,
-          spin_dof_type_active);
-      check_cuda(cudaGetLastError(), "write device LAMMPS mforces");
-    }
   }
 
   const int virial_output_atom_count =
@@ -451,7 +458,7 @@ void write_lammps_device_outputs(
       (result.potential_per_atom != nullptr ||
        result.virials_per_atom9 != nullptr ||
        result.spin_transfer_per_atom_row_major9 != nullptr)) {
-    write_lammps_atom_outputs<<<atom_blocks, kThreads>>>(
+    write_lammps_atom_outputs<<<atom_blocks, kThreads, 0, stream>>>(
         input.nlocal,
         virial_output_atom_count,
         spin_transfer_output_atom_count,
@@ -475,10 +482,10 @@ void write_lammps_device_outputs(
 
   if (input.nlocal == 0) {
     check_cuda(
-        cudaMemset(result.total_potential, 0, sizeof(double)),
+        cudaMemsetAsync(result.total_potential, 0, sizeof(double), stream),
         "clear empty device LAMMPS total potential");
     check_cuda(
-        cudaMemset(result.total_virial6, 0, 6 * sizeof(double)),
+        cudaMemsetAsync(result.total_virial6, 0, 6 * sizeof(double), stream),
         "clear empty device LAMMPS total virial");
     return;
   }
@@ -488,9 +495,10 @@ void write_lammps_device_outputs(
   const int partial_blocks = (reduction_atom_count + kThreads - 1) / kThreads;
   const dim3 reduction_grid(partial_blocks, 7);
   reduce_lammps_partial_sums<<<
-          reduction_grid,
+      reduction_grid,
       kThreads,
-      kThreads * sizeof(double)>>>(
+      kThreads * sizeof(double),
+      stream>>>(
       input.nlocal,
       virial_atom_count,
       static_cast<int>(view.atom_capacity),
@@ -500,7 +508,7 @@ void write_lammps_device_outputs(
       view.lammps_partial_sums);
   check_cuda(cudaGetLastError(), "reduce device LAMMPS partial sums");
 
-  finalize_lammps_totals<<<7, kThreads, kThreads * sizeof(double)>>>(
+  finalize_lammps_totals<<<7, kThreads, kThreads * sizeof(double), stream>>>(
       partial_blocks,
       view.lammps_partial_sums,
       result.total_potential,

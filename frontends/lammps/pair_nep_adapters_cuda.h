@@ -14,6 +14,8 @@ PairStyle(nep/gpu/kk/device,PairNEPAdaptersCUDA);
 
 #include "pair_nep_adapters_common.h"
 
+#include <cstdint>
+
 #ifdef LMP_KOKKOS
 #include "kokkos_base.h"
 #include "kokkos_type.h"
@@ -52,8 +54,8 @@ class PairNEPAdaptersCUDA : public PairNEPAdaptersCommon
   void pack_kokkos_per_atom_tallies();
 
   Kokkos::View<int*, LMPDeviceType> d_type_map_;
-  Kokkos::View<double*, LMPDeviceType> d_total_potential_;
-  Kokkos::View<double*, LMPDeviceType> d_total_virial6_;
+  Kokkos::View<double*, LMPDeviceType> d_totals7_;
+  Kokkos::View<double*, LMPDeviceType>::HostMirror h_totals7_;
   DAT::tdual_efloat_1d k_eatom_;
   DAT::tdual_virial_array k_vatom_;
   KokkosCvatom k_cvatom_;
@@ -63,6 +65,7 @@ class PairNEPAdaptersCUDA : public PairNEPAdaptersCommon
   Kokkos::View<double*, LMPDeviceType> d_lammps_raw9_;
   int d_type_map_length_ = 0;
   bool reverse_per_atom_virial_ = false;
+  std::uint64_t neighbor_generation_ = 1;
 #else
  private:
 #endif

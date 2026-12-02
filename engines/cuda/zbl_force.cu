@@ -394,7 +394,8 @@ void accumulate_zbl_forces_on_device(
     const DeviceModel& model,
     DeviceWorkspace& workspace,
     bool accumulate_energy_virial,
-    VirialTarget virial_target) {
+    VirialTarget virial_target,
+    cudaStream_t stream) {
   require(
       virial_target != VirialTarget::center_and_neighbor_float_sink,
       "ZBL forces do not support the float virial sink");
@@ -435,7 +436,7 @@ void accumulate_zbl_forces_on_device(
       constexpr bool kVirialToNeighbor =
           decltype(virial_to_neighbor_tag)::value;
       accumulate_zbl_forces<kAccumulateEnergyVirial, kVirialToNeighbor>
-          <<<blocks, threads>>>(
+          <<<blocks, threads, 0, stream>>>(
           atom_count,
           static_cast<int>(view.atom_capacity),
           protocol.num_types,

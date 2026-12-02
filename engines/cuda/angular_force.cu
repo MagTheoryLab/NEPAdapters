@@ -34,9 +34,11 @@ __device__ __forceinline__ void find_fc_and_fcp(
     float& fc,
     float& fcp) {
   if (r < rc) {
-    const float x = r * rcinv;
-    fc = 0.5f * cosf(kPi * x) + 0.5f;
-    fcp = -1.5707963f * sinf(kPi * x) * rcinv;
+    const float arg = kPi * (r * rcinv);
+    float s, c;
+    sincosf(arg, &s, &c);
+    fc = 0.5f * c + 0.5f;
+    fcp = -1.5707963f * s * rcinv;
   } else {
     fc = 0.0f;
     fcp = 0.0f;
@@ -50,18 +52,12 @@ __device__ __forceinline__ void add_unit_spherical_derivative_accumulated(
     float grad_x,
     float grad_y,
     float grad_z,
-    float rinv,
-    const float* unit,
-    float* force) {
-  const float ux = unit[0];
-  const float uy = unit[1];
-  const float uz = unit[2];
-  const float projection = grad_x * ux + grad_y * uy + grad_z * uz;
-  const float radial = gnp_scale * y_value;
-  const float angular = gn_scale * rinv;
-  force[0] += radial * ux + angular * (grad_x - ux * projection);
-  force[1] += radial * uy + angular * (grad_y - uy * projection);
-  force[2] += radial * uz + angular * (grad_z - uz * projection);
+    float& radial_sum,
+    float* grad_sum) {
+  radial_sum += gnp_scale * y_value;
+  grad_sum[0] += gn_scale * grad_x;
+  grad_sum[1] += gn_scale * grad_y;
+  grad_sum[2] += gn_scale * grad_z;
 }
 
 struct AngularPullScales {
@@ -654,9 +650,9 @@ __device__ __forceinline__ void accumulate_angular_component(
     int alpha,
     float gn_scale,
     float gnp_scale,
-    float rinv,
     const float* unit,
-    float* force) {
+    float& radial_sum,
+    float* grad_sum) {
   const float x = unit[0];
   const float y = unit[1];
   const float z = unit[2];
@@ -671,94 +667,94 @@ __device__ __forceinline__ void accumulate_angular_component(
   switch (alpha) {
     case 0:
       add_unit_spherical_derivative_accumulated(
-          gn_scale, gnp_scale, z, 0.0f, 0.0f, 1.0f, rinv, unit, force);
+          gn_scale, gnp_scale, z, 0.0f, 0.0f, 1.0f, radial_sum, grad_sum);
       break;
     case 1:
       add_unit_spherical_derivative_accumulated(
-          gn_scale, gnp_scale, x, 1.0f, 0.0f, 0.0f, rinv, unit, force);
+          gn_scale, gnp_scale, x, 1.0f, 0.0f, 0.0f, radial_sum, grad_sum);
       break;
     case 2:
       add_unit_spherical_derivative_accumulated(
-          gn_scale, gnp_scale, y, 0.0f, 1.0f, 0.0f, rinv, unit, force);
+          gn_scale, gnp_scale, y, 0.0f, 1.0f, 0.0f, radial_sum, grad_sum);
       break;
     case 3:
       add_unit_spherical_derivative_accumulated(
           gn_scale, gnp_scale, -1.0f + 3.0f * z2,
-          0.0f, 0.0f, 6.0f * z, rinv, unit, force);
+          0.0f, 0.0f, 6.0f * z, radial_sum, grad_sum);
       break;
     case 4:
       add_unit_spherical_derivative_accumulated(
-          gn_scale, gnp_scale, z * x, z, 0.0f, x, rinv, unit, force);
+          gn_scale, gnp_scale, z * x, z, 0.0f, x, radial_sum, grad_sum);
       break;
     case 5:
       add_unit_spherical_derivative_accumulated(
-          gn_scale, gnp_scale, z * y, 0.0f, z, y, rinv, unit, force);
+          gn_scale, gnp_scale, z * y, 0.0f, z, y, radial_sum, grad_sum);
       break;
     case 6:
       add_unit_spherical_derivative_accumulated(
           gn_scale, gnp_scale, x2_minus_y2,
-          2.0f * x, -2.0f * y, 0.0f, rinv, unit, force);
+          2.0f * x, -2.0f * y, 0.0f, radial_sum, grad_sum);
       break;
     case 7:
       add_unit_spherical_derivative_accumulated(
           gn_scale, gnp_scale, two_xy,
-          2.0f * y, 2.0f * x, 0.0f, rinv, unit, force);
+          2.0f * y, 2.0f * x, 0.0f, radial_sum, grad_sum);
       break;
     case 8:
       add_unit_spherical_derivative_accumulated(
           gn_scale, gnp_scale, -3.0f * z + 5.0f * z * z2,
-          0.0f, 0.0f, -3.0f + 15.0f * z2, rinv, unit, force);
+          0.0f, 0.0f, -3.0f + 15.0f * z2, radial_sum, grad_sum);
       break;
     case 9: {
       const float a = -1.0f + 5.0f * z2;
       add_unit_spherical_derivative_accumulated(
           gn_scale, gnp_scale, a * x,
-          a, 0.0f, 10.0f * x * z, rinv, unit, force);
+          a, 0.0f, 10.0f * x * z, radial_sum, grad_sum);
       break;
     }
     case 10: {
       const float a = -1.0f + 5.0f * z2;
       add_unit_spherical_derivative_accumulated(
           gn_scale, gnp_scale, a * y,
-          0.0f, a, 10.0f * y * z, rinv, unit, force);
+          0.0f, a, 10.0f * y * z, radial_sum, grad_sum);
       break;
     }
     case 11:
       add_unit_spherical_derivative_accumulated(
           gn_scale, gnp_scale, z * x2_minus_y2,
           2.0f * x * z, -2.0f * y * z, x2_minus_y2,
-          rinv, unit, force);
+          radial_sum, grad_sum);
       break;
     case 12:
       add_unit_spherical_derivative_accumulated(
           gn_scale, gnp_scale, z * two_xy,
           2.0f * y * z, 2.0f * x * z, two_xy,
-          rinv, unit, force);
+          radial_sum, grad_sum);
       break;
     case 13:
       add_unit_spherical_derivative_accumulated(
           gn_scale, gnp_scale, x3_minus_3xy2,
           3.0f * x2 - 3.0f * y2, -6.0f * x * y, 0.0f,
-          rinv, unit, force);
+          radial_sum, grad_sum);
       break;
     case 14:
       add_unit_spherical_derivative_accumulated(
           gn_scale, gnp_scale, three_x2y_minus_y3,
           6.0f * x * y, 3.0f * x2 - 3.0f * y2, 0.0f,
-          rinv, unit, force);
+          radial_sum, grad_sum);
       break;
     case 15:
       add_unit_spherical_derivative_accumulated(
           gn_scale, gnp_scale, 3.0f - 30.0f * z2 + 35.0f * z2 * z2,
           0.0f, 0.0f, -60.0f * z + 140.0f * z * z2,
-          rinv, unit, force);
+          radial_sum, grad_sum);
       break;
     case 16: {
       const float z_factor = -3.0f * z + 7.0f * z * z2;
       add_unit_spherical_derivative_accumulated(
           gn_scale, gnp_scale, z_factor * x,
           z_factor, 0.0f, (-3.0f + 21.0f * z2) * x,
-          rinv, unit, force);
+          radial_sum, grad_sum);
       break;
     }
     case 17: {
@@ -766,7 +762,7 @@ __device__ __forceinline__ void accumulate_angular_component(
       add_unit_spherical_derivative_accumulated(
           gn_scale, gnp_scale, z_factor * y,
           0.0f, z_factor, (-3.0f + 21.0f * z2) * y,
-          rinv, unit, force);
+          radial_sum, grad_sum);
       break;
     }
     case 18: {
@@ -774,7 +770,7 @@ __device__ __forceinline__ void accumulate_angular_component(
       add_unit_spherical_derivative_accumulated(
           gn_scale, gnp_scale, a * x2_minus_y2,
           2.0f * x * a, -2.0f * y * a, 14.0f * z * x2_minus_y2,
-          rinv, unit, force);
+          radial_sum, grad_sum);
       break;
     }
     case 19: {
@@ -782,20 +778,20 @@ __device__ __forceinline__ void accumulate_angular_component(
       add_unit_spherical_derivative_accumulated(
           gn_scale, gnp_scale, a * two_xy,
           2.0f * y * a, 2.0f * x * a, 14.0f * z * two_xy,
-          rinv, unit, force);
+          radial_sum, grad_sum);
       break;
     }
     case 20:
       add_unit_spherical_derivative_accumulated(
           gn_scale, gnp_scale, z * x3_minus_3xy2,
           z * (3.0f * x2 - 3.0f * y2), z * (-6.0f * x * y),
-          x3_minus_3xy2, rinv, unit, force);
+          x3_minus_3xy2, radial_sum, grad_sum);
       break;
     case 21:
       add_unit_spherical_derivative_accumulated(
           gn_scale, gnp_scale, z * three_x2y_minus_y3,
           z * 6.0f * x * y, z * (3.0f * x2 - 3.0f * y2),
-          three_x2y_minus_y3, rinv, unit, force);
+          three_x2y_minus_y3, radial_sum, grad_sum);
       break;
     case 22: {
       const float value = x * x3_minus_3xy2 - y * three_x2y_minus_y3;
@@ -803,7 +799,7 @@ __device__ __forceinline__ void accumulate_angular_component(
           gn_scale, gnp_scale, value,
           4.0f * x * x2 - 12.0f * x * y2,
           -12.0f * x2 * y + 4.0f * y * y2, 0.0f,
-          rinv, unit, force);
+          radial_sum, grad_sum);
       break;
     }
     default: {
@@ -812,7 +808,7 @@ __device__ __forceinline__ void accumulate_angular_component(
           gn_scale, gnp_scale, value,
           12.0f * x2 * y - 4.0f * y * y2,
           4.0f * x * x2 - 12.0f * x * y2, 0.0f,
-          rinv, unit, force);
+          radial_sum, grad_sum);
       break;
     }
   }
@@ -978,9 +974,9 @@ __device__ __noinline__ void accumulate_extended_order(
     int warp_width,
     const float* gn,
     const float* gnp,
-    float rinv,
     const float* unit,
-    float* force) {
+    float& radial_sum,
+    float* grad_sum) {
   constexpr int kStart = L * L - 1;
   const float x = unit[0];
   const float y = unit[1];
@@ -1028,9 +1024,8 @@ __device__ __noinline__ void accumulate_extended_order(
           0.0f,
           0.0f,
           dz_factor,
-          rinv,
-          unit,
-          force);
+          radial_sum,
+          grad_sum);
       continue;
     }
 
@@ -1059,9 +1054,8 @@ __device__ __noinline__ void accumulate_extended_order(
         z_factor * scale * previous_real,
         -z_factor * scale * previous_imag,
         dz_factor * real_part,
-        rinv,
-        unit,
-        force);
+        radial_sum,
+        grad_sum);
 
     float imag_gn_scale = 0.0f;
     float imag_gnp_scale = 0.0f;
@@ -1082,9 +1076,8 @@ __device__ __noinline__ void accumulate_extended_order(
         z_factor * scale * previous_imag,
         z_factor * scale * previous_real,
         dz_factor * imag_part,
-        rinv,
-        unit,
-        force);
+        radial_sum,
+        grad_sum);
   }
 }
 
@@ -1479,7 +1472,8 @@ __global__ void accumulate_angular_forces_pull_tile(
       }
     }
 
-    float f12[3] = {0.0f, 0.0f, 0.0f};
+    float radial_sum = 0.0f;
+    float grad_sum[3] = {0.0f, 0.0f, 0.0f};
     if constexpr (!ExtendedAngular) {
 #pragma unroll
       for (int round = 0; round < active_alpha_rounds; ++round) {
@@ -1500,9 +1494,9 @@ __global__ void accumulate_angular_forces_pull_tile(
                 alpha,
                 gn_scale,
                 gnp_scale,
-                rinv,
                 unit,
-                f12);
+                radial_sum,
+                grad_sum);
           }
         }
       }
@@ -1528,9 +1522,9 @@ __global__ void accumulate_angular_forces_pull_tile(
                 alpha,
                 gn_scale,
                 gnp_scale,
-                rinv,
                 unit,
-                f12);
+                radial_sum,
+                grad_sum);
           }
         }
       }
@@ -1543,9 +1537,9 @@ __global__ void accumulate_angular_forces_pull_tile(
             EdgesPerAtomBatch,
             gn,
             gnp,
-            rinv,
             unit,
-            f12);
+            radial_sum,
+            grad_sum);
       }
       if (l_max_3body >= 6) {
         accumulate_extended_order<6>(
@@ -1555,9 +1549,9 @@ __global__ void accumulate_angular_forces_pull_tile(
             EdgesPerAtomBatch,
             gn,
             gnp,
-            rinv,
             unit,
-            f12);
+            radial_sum,
+            grad_sum);
       }
       if (l_max_3body >= 7) {
         accumulate_extended_order<7>(
@@ -1567,9 +1561,9 @@ __global__ void accumulate_angular_forces_pull_tile(
             EdgesPerAtomBatch,
             gn,
             gnp,
-            rinv,
             unit,
-            f12);
+            radial_sum,
+            grad_sum);
       }
       if (l_max_3body >= 8) {
         accumulate_extended_order<8>(
@@ -1579,11 +1573,19 @@ __global__ void accumulate_angular_forces_pull_tile(
             EdgesPerAtomBatch,
             gn,
             gnp,
-            rinv,
             unit,
-            f12);
+            radial_sum,
+            grad_sum);
       }
     }
+
+    const float projection =
+        grad_sum[0] * unit[0] + grad_sum[1] * unit[1] + grad_sum[2] * unit[2];
+    const float f12[3] = {
+        radial_sum * unit[0] + (grad_sum[0] - unit[0] * projection) * rinv,
+        radial_sum * unit[1] + (grad_sum[1] - unit[1] * projection) * rinv,
+        radial_sum * unit[2] + (grad_sum[2] - unit[2] * projection) * rinv,
+    };
 
     if (active_edge) {
       center_fx += f12[0];
@@ -1674,7 +1676,8 @@ void launch_angular_pull_tile(
     int atom_count,
     const DeviceModelView& model_view,
     const DeviceWorkspaceView& view,
-    bool virial_to_neighbor) {
+    bool virial_to_neighbor,
+    cudaStream_t stream) {
   constexpr int kAtomsPerWarp = 32 / EdgesPerAtomBatch;
   static_assert(
       EdgesPerAtomBatch == 4 || EdgesPerAtomBatch == 8 ||
@@ -1693,7 +1696,7 @@ void launch_angular_pull_tile(
       kAtomsPerWarp,
       EdgesPerAtomBatch,
       ExtendedAngular>
-      <<<tile_blocks, kAngularForceThreads>>>(
+      <<<tile_blocks, kAngularForceThreads, 0, stream>>>(
           atom_count,
           static_cast<int>(view.atom_capacity),
           protocol.num_types,
@@ -1736,61 +1739,62 @@ void dispatch_angular_pull_tile_shape(
     int atom_count,
     const DeviceModelView& model_view,
     const DeviceWorkspaceView& view,
-    bool virial_to_neighbor) {
+    bool virial_to_neighbor,
+    cudaStream_t stream) {
   switch (protocol.n_max_angular) {
     case 0:
       launch_angular_pull_tile<
           AccumulateVirial, FloatVirialSink, 1, 4, ExtendedAngular>(
           protocol, atom_count, model_view, view,
-          virial_to_neighbor);
+          virial_to_neighbor, stream);
       break;
     case 1:
       launch_angular_pull_tile<
           AccumulateVirial, FloatVirialSink, 2, 4, ExtendedAngular>(
           protocol, atom_count, model_view, view,
-          virial_to_neighbor);
+          virial_to_neighbor, stream);
       break;
     case 2:
       launch_angular_pull_tile<
           AccumulateVirial, FloatVirialSink, 3, 8, ExtendedAngular>(
           protocol, atom_count, model_view, view,
-          virial_to_neighbor);
+          virial_to_neighbor, stream);
       break;
     case 3:
       launch_angular_pull_tile<
           AccumulateVirial, FloatVirialSink, 4, 8, ExtendedAngular>(
           protocol, atom_count, model_view, view,
-          virial_to_neighbor);
+          virial_to_neighbor, stream);
       break;
     case 4:
       launch_angular_pull_tile<
           AccumulateVirial, FloatVirialSink, 5, 8, ExtendedAngular>(
           protocol, atom_count, model_view, view,
-          virial_to_neighbor);
+          virial_to_neighbor, stream);
       break;
     case 5:
       launch_angular_pull_tile<
           AccumulateVirial, FloatVirialSink, 6, 8, ExtendedAngular>(
           protocol, atom_count, model_view, view,
-          virial_to_neighbor);
+          virial_to_neighbor, stream);
       break;
     case 6:
       launch_angular_pull_tile<
           AccumulateVirial, FloatVirialSink, 7, 16, ExtendedAngular>(
           protocol, atom_count, model_view, view,
-          virial_to_neighbor);
+          virial_to_neighbor, stream);
       break;
     case 7:
       launch_angular_pull_tile<
           AccumulateVirial, FloatVirialSink, 8, 16, ExtendedAngular>(
           protocol, atom_count, model_view, view,
-          virial_to_neighbor);
+          virial_to_neighbor, stream);
       break;
     case 8:
       launch_angular_pull_tile<
           AccumulateVirial, FloatVirialSink, 9, 16, ExtendedAngular>(
           protocol, atom_count, model_view, view,
-          virial_to_neighbor);
+          virial_to_neighbor, stream);
       break;
   }
 }
@@ -1801,16 +1805,17 @@ void dispatch_angular_pull_tile(
     int atom_count,
     const DeviceModelView& model_view,
     const DeviceWorkspaceView& view,
-    bool virial_to_neighbor) {
+    bool virial_to_neighbor,
+    cudaStream_t stream = nullptr) {
   if (protocol.body_channels.l_max_3body <= 4) {
     dispatch_angular_pull_tile_shape<
         AccumulateVirial, FloatVirialSink, false>(
-        protocol, atom_count, model_view, view, virial_to_neighbor);
+        protocol, atom_count, model_view, view, virial_to_neighbor, stream);
     return;
   }
   dispatch_angular_pull_tile_shape<
       AccumulateVirial, FloatVirialSink, true>(
-      protocol, atom_count, model_view, view, virial_to_neighbor);
+      protocol, atom_count, model_view, view, virial_to_neighbor, stream);
 }
 
 void validate_angular_force_inputs(
@@ -1895,7 +1900,8 @@ void accumulate_l2_angular_forces_on_device(
     int atom_count,
     const DeviceModel& model,
     DeviceWorkspace& workspace,
-    VirialTarget virial_target) {
+    VirialTarget virial_target,
+    cudaStream_t stream) {
   const DeviceModelView model_view = model.view();
   const DeviceWorkspaceView view = workspace.view();
   validate_angular_force_inputs(protocol, atom_count, model_view, view);
@@ -1904,21 +1910,21 @@ void accumulate_l2_angular_forces_on_device(
     switch (virial_target) {
       case VirialTarget::none:
         dispatch_angular_pull_tile<false, false>(
-            protocol, atom_count, model_view, view, false);
+            protocol, atom_count, model_view, view, false, stream);
         break;
       case VirialTarget::center_atom:
         dispatch_angular_pull_tile<true, false>(
-            protocol, atom_count, model_view, view, false);
+            protocol, atom_count, model_view, view, false, stream);
         break;
       case VirialTarget::neighbor_atom:
         dispatch_angular_pull_tile<true, false>(
-            protocol, atom_count, model_view, view, true);
+            protocol, atom_count, model_view, view, true, stream);
         break;
       case VirialTarget::center_and_neighbor_float_sink:
         require(view.per_atom_virial_float_soa9 != nullptr,
                 "workspace missing per-atom virial sink");
         dispatch_angular_pull_tile<true, true>(
-            protocol, atom_count, model_view, view, false);
+            protocol, atom_count, model_view, view, false, stream);
         break;
     }
   }

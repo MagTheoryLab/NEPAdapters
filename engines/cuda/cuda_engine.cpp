@@ -162,8 +162,13 @@ int mpi_rank_from_env() {
 
 class LammpsDevicePairProfiler {
  public:
-  LammpsDevicePairProfiler(int nlocal, bool rebuild_workspace)
-      : nlocal_(nlocal), rebuild_workspace_(rebuild_workspace) {
+  LammpsDevicePairProfiler(
+      int nlocal,
+      bool rebuild_workspace,
+      cudaStream_t stream = nullptr)
+      : nlocal_(nlocal),
+        rebuild_workspace_(rebuild_workspace),
+        stream_(stream) {
     const char* raw = std::getenv("NEP_ADAPTERS_PROFILE_PAIR");
     if (raw == nullptr || raw[0] == '\0') {
       return;
@@ -181,7 +186,7 @@ class LammpsDevicePairProfiler {
     enabled_ = true;
     cudaEventCreate(&mark_);
     cudaEventCreate(&now_);
-    cudaEventRecord(mark_);
+    cudaEventRecord(mark_, stream_);
   }
 
   ~LammpsDevicePairProfiler() {
@@ -197,17 +202,17 @@ class LammpsDevicePairProfiler {
     if (!enabled_) {
       return;
     }
-    cudaEventRecord(now_);
+    cudaEventRecord(now_, stream_);
     cudaEventSynchronize(now_);
     cudaEventElapsedTime(&target_ms, mark_, now_);
-    cudaEventRecord(mark_);
+    cudaEventRecord(mark_, stream_);
   }
 
   bool enabled() const { return enabled_; }
 
   void reset() {
     if (enabled_) {
-      cudaEventRecord(mark_);
+      cudaEventRecord(mark_, stream_);
     }
   }
 
@@ -263,6 +268,7 @@ class LammpsDevicePairProfiler {
   int sample_ = 0;
   int nlocal_ = 0;
   bool rebuild_workspace_ = false;
+  cudaStream_t stream_ = nullptr;
   cudaEvent_t mark_ = nullptr;
   cudaEvent_t now_ = nullptr;
 };
@@ -772,8 +778,12 @@ void copy_device_doubles_to_host(
   }
 }
 
-void clear_device_doubles(double* device, std::size_t count) {
-  const cudaError_t status = cudaMemset(device, 0, count * sizeof(double));
+void clear_device_doubles(
+    double* device,
+    std::size_t count,
+    cudaStream_t stream = nullptr) {
+  const cudaError_t status =
+      cudaMemsetAsync(device, 0, count * sizeof(double), stream);
   if (status != cudaSuccess) {
     throw std::runtime_error("failed to clear CUDA double buffer");
   }
@@ -1616,7 +1626,8 @@ class CudaModel : public nep_adapters::Model {
       const bool neighbor_capacity_needs_runtime_check =
           input.max_neighbors > external_protocol.neighbor_capacity_radial ||
           input.max_neighbors > external_protocol.neighbor_capacity_angular;
-      LammpsDevicePairProfiler profiler(input.nlocal, rebuild_workspace);
+      const cudaStream_t stream = static_cast<cudaStream_t>(input.stream);
+      LammpsDevicePairProfiler profiler(input.nlocal, rebuild_workspace, stream);
       float stage_ms = 0.0f;
       float clear_ms = 0.0f;
       float descriptor_ann_ms = 0.0f;
@@ -1636,12 +1647,19 @@ class CudaModel : public nep_adapters::Model {
               active_atom_capacity,
               needs_per_atom_virial_sink,
               needs_spin_transfer);
+      if (rebuild_workspace) {
+        lammps_device_neighbor_cache_.reset();
+      }
+      bool types_reused = false;
       nep_adapters::cuda_backend::stage_lammps_device_neighbors_on_device(
           input,
           external_protocol,
           workspace,
           rebuild_workspace || neighbor_capacity_needs_runtime_check,
-          protocol_.spin_type_semantics ? device_.view().spin_dof_type_active : nullptr);
+          protocol_.spin_type_semantics ? device_.view().spin_dof_type_active : nullptr,
+          stream,
+          &lammps_device_neighbor_cache_,
+          &types_reused);
       profiler.split(stage_ms);
 
       const nep_adapters::cuda_backend::SimulationBox box =
@@ -1652,22 +1670,24 @@ class CudaModel : public nep_adapters::Model {
       const bool accumulate_virial =
           result.total_virial6 != nullptr || result.virials_per_atom9 != nullptr;
       if (store_potential) {
-        clear_device_doubles(view.potential, static_cast<std::size_t>(input.nlocal));
+        clear_device_doubles(
+            view.potential, static_cast<std::size_t>(input.nlocal), stream);
       }
-      clear_device_doubles(view.force_soa3, view.atom_capacity * 3);
+      clear_device_doubles(view.force_soa3, view.atom_capacity * 3, stream);
       if (view.mforce_soa3 != nullptr) {
-        clear_device_doubles(view.mforce_soa3, view.atom_capacity * 3);
+        clear_device_doubles(view.mforce_soa3, view.atom_capacity * 3, stream);
       }
       if (accumulate_virial) {
-        clear_device_doubles(view.virial_soa9, view.atom_capacity * 9);
+        clear_device_doubles(view.virial_soa9, view.atom_capacity * 9, stream);
       }
       profiler.split(clear_ms);
-      const auto force_request = make_force_evaluation_request(
+      auto force_request = make_force_evaluation_request(
           nep_adapters::cuda_backend::ForceNeighborTopology::external_full,
           store_potential,
           result.total_virial6 != nullptr,
           result.virials_per_atom9 != nullptr,
           needs_spin_transfer);
+      force_request.rebuild_type_schedule = !types_reused;
       nep_adapters::cuda_backend::ForcePipelineTimings pipeline_timings;
       nep_adapters::cuda_backend::run_force_pipeline(
           external_protocol,
@@ -1676,7 +1696,8 @@ class CudaModel : public nep_adapters::Model {
           box,
           device_,
           workspace,
-          profiler.enabled() ? &pipeline_timings : nullptr);
+          profiler.enabled() ? &pipeline_timings : nullptr,
+          stream);
       descriptor_ann_ms = pipeline_timings.descriptor_ann_ms;
       radial_force_ms = pipeline_timings.radial_force_ms;
       angular_force_ms = pipeline_timings.angular_force_ms;
@@ -1691,7 +1712,8 @@ class CudaModel : public nep_adapters::Model {
           input,
           result,
           workspace,
-          protocol_.spin_mode != 0 ? device_.view().spin_dof_type_active : nullptr);
+          protocol_.spin_mode != 0 ? device_.view().spin_dof_type_active : nullptr,
+          stream);
       profiler.split(output_ms);
       profiler.print(
           stage_ms,
@@ -1844,6 +1866,7 @@ class CudaModel : public nep_adapters::Model {
   int lammps_device_angular_capacity_ = 0;
   bool lammps_device_has_per_atom_virial_sink_ = false;
   bool lammps_device_has_spin_transfer_ = false;
+  nep_adapters::cuda_backend::LammpsDeviceNeighborCache lammps_device_neighbor_cache_;
 };
 
 class CudaEngine : public nep_adapters::Engine {
