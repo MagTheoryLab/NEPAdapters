@@ -43,9 +43,9 @@ void add_spin_arrays(WorkspacePlan& plan, const ModelProtocol& protocol) {
   add_array(plan, "spins_soa3", ScalarType::float64, plan.atom_capacity * 3);
   add_array(plan, "mforce_soa3", ScalarType::float64, plan.atom_capacity * 3);
   const auto layout = make_spin_density_layout(protocol);
-  // The compiled SOC forward pass also retains its geometric moments for
-  // the center-spin pullback. Other layouts store only descriptor moments.
-  const int geometric_components = protocol.spin_soc && protocol.spin_compress == 3 &&
+  // Compiled c=3, l=2, s=2 forward passes (both SOC and NoSOC) also retain
+  // geometric moments for O(1) center-spin pullback in forces_fused3.
+  const int geometric_components = protocol.spin_compress == 3 &&
     protocol.spin_l_max == 2 && protocol.spin_order == 2 ? 9 : 0;
   add_array(plan, "spin_moments", ScalarType::float32,
     plan.atom_capacity * static_cast<std::size_t>(

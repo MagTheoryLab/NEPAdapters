@@ -2394,7 +2394,238 @@ static __global__ void forces_l1_fused(
   }
 }
 
+// General L=2, S<=2, C>=2 full-warp (3x10 = 30-lane) fused forward kernel:
+// 32-edge lockstep prep (branchless phi), 9-register/thread single-pass accumulation
+// (zero switch divergence, zero lane-0 serialization), 1-shot 3-channel contraction,
+// optional geometric moment store for O(1) center-spin pullback in forces_fused3.
+template<class Layout, bool StoreGeometric = false, int BlockSize = 128>
+static __global__ void descriptors_s2_c3_warp(
+  Layout v, int atom_count, int n, int structural_dim, int types, int na, int basis, Geometry box,
+  const int* __restrict__ type, const int* __restrict__ active,
+  const double* __restrict__ positions, const double* __restrict__ spins,
+  const int* __restrict__ nn, const int* __restrict__ nl, const double* edges, int plane,
+  const float* __restrict__ cutoffs, const float* __restrict__ angular,
+  const float* __restrict__ parameters, float* moments, float* q,
+  const int* __restrict__ coop_index,
+  const CompactTerm* __restrict__ fwd_terms) {
+  constexpr int width = 32;
+  constexpr int groups = BlockSize / width;
+  constexpr int G = 9;
+  constexpr int MaxChunk = 3;
+  static_assert(Layout::harmonic_capacity == G && Layout::spin_capacity <= 10);
+  struct State {
+    union {
+      struct {
+        int act[width];
+        float w[width][MaxChunk];
+        float y[width][G];
+        float phi[width][10];
+      } batch;
+      struct {
+        float density[MaxChunk][10][G];
+        float phi_i[10];
+        float h[MaxChunk][Layout::component_capacity];
+      } out;
+    };
+  };
+  __shared__ State states[groups];
+  const int lane = threadIdx.x & 31;
+  const int group = threadIdx.x >> 5;
+  const int work = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int num_chunks = (v.channels + MaxChunk - 1) / MaxChunk;
+  const int i = work / num_chunks;
+  const int chunk_id = work % num_chunks;
+  if (i >= atom_count) return;
+  const int c_base = chunk_id * MaxChunk;
+  const int chunk_c = (v.channels - c_base) < MaxChunk ? (v.channels - c_base) : MaxChunk;
+  constexpr unsigned mask = 0xffffffffu;
+  State& state = states[group];
+
+  const int my_ck = lane / 10;
+  const int my_a = lane - my_ck * 10;
+  const bool active_acc = (lane < 30) && (my_ck < chunk_c) && (my_a < v.spin_components);
+
+  float dens_reg[G] = {};
+  const int type_i = type[i];
+  const int nn_i = nn[i];
+
+  constexpr float c1 = 1.7320508075688772f;
+  constexpr float c2a = 3.8729833462074170f;
+  constexpr float c2b = 1.1180339887498949f;
+  constexpr float c2c = 2.2360679774997898f;
+  constexpr float c2d = 1.9364916731037085f;
+
+  for (int base = 0; base < nn_i; base += width) {
+    const int chunk = (base + width <= nn_i) ? width : (nn_i - base);
+    bool is_valid = false;
+    int j_act = 0;
+    float w_e[MaxChunk] = {}, dw_dummy[MaxChunk];
+    float y_e[G];
+    float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+    if (lane < chunk) {
+      const int slot = (base + lane) * n + i;
+      const int j = nl[slot];
+      const int type_j = type[j];
+      const int pair = type_i * types + type_j;
+      float r[3], u[3];
+      displacement(n, i, j, slot, box, positions, edges, plane, r);
+      const float distance = sqrtf(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+      const float cutoff = cutoffs[pair];
+      if (distance > 1.0e-12f && distance < cutoff) {
+        is_valid = true;
+        const float rinv = 1.0f / distance;
+        u[0] = r[0] * rinv; u[1] = r[1] * rinv; u[2] = r[2] * rinv;
+        spherical_values_fast<2>(u, y_e);
+        radial_fused_chunk<false, MaxChunk>(
+            basis, pair, v.channels, c_base, chunk_c, cutoff, distance, angular, w_e, dw_dummy);
+        j_act = active[type_j] != 0 ? 1 : 0;
+        if (j_act) {
+          sx = static_cast<float>(spins[j]);
+          sy = static_cast<float>(spins[n + j]);
+          sz = static_cast<float>(spins[2 * n + j]);
+        }
+      }
+    }
+    const unsigned valid_bits = __ballot_sync(mask, is_valid);
+    const int valid_count = __popc(valid_bits);
+    if (is_valid) {
+      const int out = __popc(valid_bits & ((1u << lane) - 1u));
+      state.batch.act[out] = j_act;
+      #pragma unroll
+      for (int k = 0; k < MaxChunk; ++k) state.batch.w[out][k] = w_e[k];
+      #pragma unroll
+      for (int g = 0; g < G; ++g) state.batch.y[out][g] = y_e[g];
+      state.batch.phi[out][0] = 1.0f;
+      if (j_act) {
+        const float x2 = sx * sx, y2 = sy * sy, z2 = sz * sz;
+        state.batch.phi[out][1] = c1 * sx;
+        state.batch.phi[out][2] = c1 * sy;
+        state.batch.phi[out][3] = c1 * sz;
+        state.batch.phi[out][4] = x2 + y2 + z2;
+        state.batch.phi[out][5] = c2a * sx * sz;
+        state.batch.phi[out][6] = c2a * sx * sy;
+        state.batch.phi[out][7] = c2c * y2 - c2b * (x2 + z2);
+        state.batch.phi[out][8] = c2a * sy * sz;
+        state.batch.phi[out][9] = c2d * (z2 - x2);
+      }
+    }
+    __syncwarp(mask);
+
+    if (active_acc) {
+      for (int e = 0; e < valid_count; ++e) {
+        if (my_a == 0 || state.batch.act[e]) {
+          const float wp = state.batch.w[e][my_ck] * state.batch.phi[e][my_a];
+          #pragma unroll
+          for (int g = 0; g < G; ++g) dens_reg[g] += wp * state.batch.y[e][g];
+        }
+      }
+    }
+    __syncwarp(mask);
+  }
+
+  if (active_acc) {
+    #pragma unroll
+    for (int g = 0; g < G; ++g) state.out.density[my_ck][my_a][g] = dens_reg[g];
+    if constexpr (StoreGeometric) {
+      if (my_a == 0) {
+        const int c = c_base + my_ck;
+        #pragma unroll
+        for (int g = 0; g < G; ++g) {
+          moments[(v.channels * v.components + c * G + g) * n + i] = dens_reg[g];
+        }
+      }
+    }
+  } else if (lane == 31) {
+    float si[3];
+    read_spin(n, i, type, active, spins, si);
+    const float sx = si[0], sy = si[1], sz = si[2];
+    const float x2 = sx * sx, y2 = sy * sy, z2 = sz * sz;
+    state.out.phi_i[0] = 1.0f;
+    state.out.phi_i[1] = c1 * sx;
+    state.out.phi_i[2] = c1 * sy;
+    state.out.phi_i[3] = c1 * sz;
+    state.out.phi_i[4] = x2 + y2 + z2;
+    state.out.phi_i[5] = c2a * sx * sz;
+    state.out.phi_i[6] = c2a * sx * sy;
+    state.out.phi_i[7] = c2c * y2 - c2b * (x2 + z2);
+    state.out.phi_i[8] = c2a * sy * sz;
+    state.out.phi_i[9] = c2d * (z2 - x2);
+    if (c_base == 0) {
+      int column = structural_dim;
+      for (int p = 1; p < v.primitive_count; ++p)
+        if (v.primitive(p).l == 0) q[(column++) * n + i] = state.out.phi_i[v.primitive(p).offset];
+    }
+  }
+  __syncwarp(mask);
+
+  const int* fwd_offsets =
+      coop_index + (G + v.spin_components + 1 + v.term_count + 26 + v.harmonic_count);
+  const float* weights = parameters + (na + 1) * v.channels;
+  const float* center = weights + v.path_count * v.channels;
+
+  // Single pass over fwd_terms shared across all chunk_c channels simultaneously.
+  for (int m = lane; m < v.components; m += width) {
+    float acc[MaxChunk] = {};
+    for (int k = fwd_offsets[m]; k < fwd_offsets[m + 1]; ++k) {
+      const CompactTerm ct = fwd_terms[k];
+      const int geom = static_cast<int>(ct.packed & 0x1fu);
+      const int spin = static_cast<int>((ct.packed >> 5) & 0x3fu);
+      const int nb = static_cast<int>((ct.packed >> 11) & 0x1u);
+      const int path = static_cast<int>((ct.packed >> 22) & 0x3ffu);
+      const float phi_s = nb ? 0.0f : state.out.phi_i[spin];
+      #pragma unroll
+      for (int ck = 0; ck < MaxChunk; ++ck) {
+        if (ck < chunk_c) {
+          const float product = nb
+              ? state.out.density[ck][spin][geom]
+              : state.out.density[ck][0][geom] * phi_s;
+          acc[ck] += weights[path * v.channels + (c_base + ck)] * ct.coefficient * product;
+        }
+      }
+    }
+    #pragma unroll
+    for (int ck = 0; ck < MaxChunk; ++ck) {
+      if (ck < chunk_c) state.out.h[ck][m] = acc[ck];
+    }
+  }
+  __syncwarp(mask);
+
+  if (lane < chunk_c) {
+    const int ck = lane;
+    const int c = c_base + ck;
+    for (int t = 0; t < v.center_count; ++t) {
+      const Center term = v.center(t);
+      state.out.h[ck][term.output] += center[term.weight * v.channels + c] * state.out.phi_i[term.primitive];
+    }
+  }
+  __syncwarp(mask);
+
+  const int total_moments = chunk_c * v.components;
+  for (int idx = lane; idx < total_moments; idx += width) {
+    const int ck = idx / v.components;
+    const int m = idx - ck * v.components;
+    moments[((c_base + ck) * v.components + m) * n + i] = state.out.h[ck][m];
+  }
+  const int total_sectors = chunk_c * v.sector_count;
+  for (int idx = lane; idx < total_sectors; idx += width) {
+    const int ck = idx / v.sector_count;
+    const int k = idx - ck * v.sector_count;
+    const int c = c_base + ck;
+    const Sector sector = v.sector(k);
+    float norm = 0.0f;
+    for (int m = 0; m < sector.size; ++m) {
+      const float hm = state.out.h[ck][sector.offset + m];
+      norm += hm * hm;
+    }
+    q[(structural_dim + sector.norm_column + c) * n + i] = norm / sector.size;
+    if (sector.scalar_column >= 0) {
+      q[(structural_dim + sector.scalar_column + c) * n + i] = state.out.h[ck][sector.offset];
+    }
+  }
+}
+
 // General L=2,3, S<=2 half-warp forward kernel: 16-lane compacted edge batch,
+// branchless precomputed phi (zero switch divergence, zero lane-0 serialization),
 // up to MaxChunk fused channels, register density accumulation, race-free 8-byte CompactTerm contraction.
 template<class Layout, int MaxL, int MaxChunk = 3, int BlockSize = 64>
 static __global__ void descriptors_s2_halfwarp(
@@ -2416,7 +2647,7 @@ static __global__ void descriptors_s2_halfwarp(
         int act[16];
         float w[16][MaxChunk];
         float y[16][G];
-        float sj[16][3];
+        float phi[16][10];
       } batch;
       struct {
         float density[10][G];
@@ -2455,7 +2686,7 @@ static __global__ void descriptors_s2_halfwarp(
     int j_act = 0;
     float w_e[MaxChunk] = {}, dw_dummy[MaxChunk];
     float y_e[G];
-    float sj_e[3] = {};
+    float sx = 0.0f, sy = 0.0f, sz = 0.0f;
     if (lane < chunk) {
       const int slot = (base + lane) * n + i;
       const int j = nl[slot];
@@ -2474,9 +2705,9 @@ static __global__ void descriptors_s2_halfwarp(
             basis, pair, v.channels, c_base, chunk_c, cutoff, distance, angular, w_e, dw_dummy);
         j_act = active[type_j] != 0 ? 1 : 0;
         if (j_act) {
-          sj_e[0] = static_cast<float>(spins[j]);
-          sj_e[1] = static_cast<float>(spins[n + j]);
-          sj_e[2] = static_cast<float>(spins[2 * n + j]);
+          sx = static_cast<float>(spins[j]);
+          sy = static_cast<float>(spins[n + j]);
+          sz = static_cast<float>(spins[2 * n + j]);
         }
       }
     }
@@ -2489,48 +2720,33 @@ static __global__ void descriptors_s2_halfwarp(
       for (int k = 0; k < MaxChunk; ++k) state.batch.w[out][k] = w_e[k];
       #pragma unroll
       for (int g = 0; g < G; ++g) state.batch.y[out][g] = y_e[g];
+      state.batch.phi[out][0] = 1.0f;
       if (j_act) {
-        state.batch.sj[out][0] = sj_e[0];
-        state.batch.sj[out][1] = sj_e[1];
-        state.batch.sj[out][2] = sj_e[2];
+        const float x2 = sx * sx, y2 = sy * sy, z2 = sz * sz;
+        state.batch.phi[out][1] = c1 * sx;
+        state.batch.phi[out][2] = c1 * sy;
+        state.batch.phi[out][3] = c1 * sz;
+        state.batch.phi[out][4] = x2 + y2 + z2;
+        state.batch.phi[out][5] = c2a * sx * sz;
+        state.batch.phi[out][6] = c2a * sx * sy;
+        state.batch.phi[out][7] = c2c * y2 - c2b * (x2 + z2);
+        state.batch.phi[out][8] = c2a * sy * sz;
+        state.batch.phi[out][9] = c2d * (z2 - x2);
       }
     }
     __syncwarp(half_mask);
 
-    for (int e = 0; e < valid_count; ++e) {
-      const int act = state.batch.act[e];
-      if (lane == 0) {
-        #pragma unroll
-        for (int k = 0; k < MaxChunk; ++k) {
-          if (k < chunk_c) {
-            const float wk = state.batch.w[e][k];
-            #pragma unroll
-            for (int g = 0; g < G; ++g) dens_reg[k][g] += wk * state.batch.y[e][g];
-          }
-        }
-      } else if (act && lane < v.spin_components) {
-        const float sx = state.batch.sj[e][0];
-        const float sy = state.batch.sj[e][1];
-        const float sz = state.batch.sj[e][2];
-        float pa = 0.0f;
-        switch (lane) {
-          case 1: pa = c1 * sx; break;
-          case 2: pa = c1 * sy; break;
-          case 3: pa = c1 * sz; break;
-          case 4: pa = sx * sx + sy * sy + sz * sz; break;
-          case 5: pa = c2a * sx * sz; break;
-          case 6: pa = c2a * sx * sy; break;
-          case 7: pa = c2c * sy * sy - c2b * (sx * sx + sz * sz); break;
-          case 8: pa = c2a * sy * sz; break;
-          case 9: pa = c2d * (sz * sz - sx * sx); break;
-          default: pa = 0.0f; break;
-        }
-        #pragma unroll
-        for (int k = 0; k < MaxChunk; ++k) {
-          if (k < chunk_c) {
-            const float wp = state.batch.w[e][k] * pa;
-            #pragma unroll
-            for (int g = 0; g < G; ++g) dens_reg[k][g] += wp * state.batch.y[e][g];
+    if (lane < v.spin_components) {
+      for (int e = 0; e < valid_count; ++e) {
+        if (lane == 0 || state.batch.act[e]) {
+          const float pa = state.batch.phi[e][lane];
+          #pragma unroll
+          for (int k = 0; k < MaxChunk; ++k) {
+            if (k < chunk_c) {
+              const float wp = state.batch.w[e][k] * pa;
+              #pragma unroll
+              for (int g = 0; g < G; ++g) dens_reg[k][g] += wp * state.batch.y[e][g];
+            }
           }
         }
       }
