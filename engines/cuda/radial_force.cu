@@ -5,9 +5,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 namespace nep_adapters::cuda_backend {
 namespace {
@@ -265,7 +268,7 @@ __global__ void accumulate_radial_forces(
         z12);
     const float r2 = x12 * x12 + y12 * y12 + z12 * z12;
     const float r = sqrtf(r2);
-    if (r <= 0.0f) {
+    if (r <= 0.0f || r >= cutoff_radial) {
       continue;
     }
 
@@ -606,7 +609,7 @@ __global__ void accumulate_lammps_radial_forces(
         z12);
     const float r2 = x12 * x12 + y12 * y12 + z12 * z12;
     const float r = sqrtf(r2);
-    if (r <= 0.0f) {
+    if (r <= 0.0f || r >= cutoff_radial) {
       continue;
     }
 
@@ -973,7 +976,7 @@ __global__ void accumulate_lammps_radial_forces_subwarp(
         z12);
     const float r2 = x12 * x12 + y12 * y12 + z12 * z12;
     const float r = sqrtf(r2);
-    if (r <= 0.0f) {
+    if (r <= 0.0f || r >= cutoff_radial) {
       continue;
     }
 
@@ -1702,8 +1705,8 @@ void accumulate_lammps_radial_forces_on_device(
       static_cast<std::size_t>(threads) * basis_count * sizeof(float);
   constexpr std::size_t kPortableDefaultSharedBytes = 48 * 1024;
   std::size_t optin_shared_bytes = kPortableDefaultSharedBytes;
+  int device = 0;
   if (shared_bytes > kPortableDefaultSharedBytes) {
-    int device = 0;
     check_cuda(cudaGetDevice(&device), "get CUDA device for radial pull");
     cudaDeviceProp device_properties{};
     check_cuda(
@@ -1735,16 +1738,25 @@ void accumulate_lammps_radial_forces_on_device(
           decltype(virial_to_neighbor_tag)::value;
       constexpr bool kFloatSink = decltype(float_sink_tag)::value;
       if (needs_shared_memory_optin) {
-        check_cuda(
-            cudaFuncSetAttribute(
-                accumulate_lammps_radial_forces<
-                    kIncludeZbl,
-                    kAccumulateZblEnergy,
-                    kVirialToNeighbor,
-                    kFloatSink>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                static_cast<int>(shared_bytes)),
-            "configure radial pull shared memory");
+        static std::mutex attr_mutex;
+        static std::map<std::pair<int, const void*>, std::size_t> configured;
+        const void* kernel = reinterpret_cast<const void*>(
+            accumulate_lammps_radial_forces<
+                kIncludeZbl,
+                kAccumulateZblEnergy,
+                kVirialToNeighbor,
+                kFloatSink>);
+        std::lock_guard<std::mutex> lock(attr_mutex);
+        auto& high_water = configured[std::make_pair(device, kernel)];
+        if (shared_bytes > high_water) {
+          check_cuda(
+              cudaFuncSetAttribute(
+                  kernel,
+                  cudaFuncAttributeMaxDynamicSharedMemorySize,
+                  static_cast<int>(shared_bytes)),
+              "configure radial pull shared memory");
+          high_water = shared_bytes;
+        }
       }
       accumulate_lammps_radial_forces<
           kIncludeZbl,
@@ -1928,13 +1940,13 @@ void accumulate_radial_forces_batched(
       cudaMemset(
           view.force_soa3,
           0,
-          static_cast<std::size_t>(atom_count) * 3 * sizeof(double)),
+          view.atom_capacity * 3 * sizeof(double)),
       "clear batched force output");
   check_cuda(
       cudaMemset(
           view.virial_soa9,
           0,
-          static_cast<std::size_t>(atom_count) * 9 * sizeof(double)),
+          view.atom_capacity * 9 * sizeof(double)),
       "clear batched virial output");
 
   const int threads = 128;

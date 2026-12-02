@@ -3,8 +3,11 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace nep_adapters::cuda_backend {
 namespace {
@@ -22,8 +25,33 @@ constexpr unsigned kFullWarpMask = 0xffffffffu;
 
 void check_cuda(cudaError_t status, const char* message) {
   if (status != cudaSuccess) {
+    (void)cudaGetLastError();
     throw std::runtime_error(
         std::string(message) + ": " + cudaGetErrorString(status));
+  }
+}
+
+void configure_ann_dynamic_shared_memory(
+    int device,
+    const void* kernel,
+    std::size_t shared_bytes,
+    const char* action) {
+  if (shared_bytes <= kDefaultDynamicSharedMemoryBytes) {
+    return;
+  }
+  static std::mutex attr_mutex;
+  static std::map<std::pair<int, const void*>, std::size_t> configured;
+  std::lock_guard<std::mutex> lock(attr_mutex);
+  const auto key = std::make_pair(device, kernel);
+  auto& high_water = configured[key];
+  if (shared_bytes > high_water) {
+    check_cuda(
+        cudaFuncSetAttribute(
+            kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(shared_bytes)),
+        action);
+    high_water = shared_bytes;
   }
 }
 
@@ -447,11 +475,10 @@ void build_atom_type_schedule_on_device(
         static_cast<std::size_t>(properties.sharedMemPerBlockOptin));
     require(shared_bytes <= shared_limit,
             "local type grouping exceeds CUDA shared-memory capacity");
-    check_cuda(
-        cudaFuncSetAttribute(
-            build_local_type_schedule,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(shared_bytes)),
+    configure_ann_dynamic_shared_memory(
+        device,
+        reinterpret_cast<const void*>(build_local_type_schedule),
+        shared_bytes,
         "configure local type-group shared memory");
   }
   build_local_type_schedule<<<
@@ -529,19 +556,14 @@ void evaluate_ann_energy_on_device(
     }
     require(shared_bytes <= shared_limit,
             "scheduled ANN subwarp state exceeds CUDA shared-memory capacity");
-    if (protocol.hidden_neurons2 > 0) {
-      check_cuda(
-          cudaFuncSetAttribute(
-              evaluate_ann_energy_scheduled_subwarp<true>,
-              cudaFuncAttributeMaxDynamicSharedMemorySize,
-              static_cast<int>(shared_bytes)),
-          "configure scheduled ANN shared memory");
-    } else {
-      check_cuda(
-          cudaFuncSetAttribute(
-              evaluate_ann_energy_scheduled_subwarp<false>,
-              cudaFuncAttributeMaxDynamicSharedMemorySize,
-              static_cast<int>(shared_bytes)),
+    if (shared_bytes > kDefaultDynamicSharedMemoryBytes) {
+      const void* kernel = protocol.hidden_neurons2 > 0
+          ? reinterpret_cast<const void*>(evaluate_ann_energy_scheduled_subwarp<true>)
+          : reinterpret_cast<const void*>(evaluate_ann_energy_scheduled_subwarp<false>);
+      configure_ann_dynamic_shared_memory(
+          device,
+          kernel,
+          shared_bytes,
           "configure scheduled ANN shared memory");
     }
   }

@@ -463,9 +463,14 @@ void PairNEPAdaptersCUDA::compute(int eflag_in, int vflag_in) {
         "the LAMMPS Kokkos path needs a separate ghost/charge data flow";
     error->all(FLERR, message.c_str());
   }
+  if (spin_model_ && !atom->sp_flag) {
+    const std::string message =
+        label_ + ": spin model requires LAMMPS atom_style spin";
+    error->all(FLERR, message.c_str());
+  }
 
   ev_init(eflag_in, vflag_in, 0);
-  const bool want_global_tally = eflag_in || vflag_in;
+  const bool want_global_tally = eflag_global || vflag_global;
 
   const auto neighbor_ncalls = static_cast<std::int64_t>(neighbor->ncalls);
   const auto neighbor_lastcall = static_cast<std::int64_t>(neighbor->lastcall);
@@ -682,10 +687,10 @@ void PairNEPAdaptersCUDA::compute(int eflag_in, int vflag_in) {
   if (want_global_tally) {
     Kokkos::deep_copy(LMPDeviceType(), h_totals7_, d_totals7_);
     LMPDeviceType().fence();
-    if (eflag_in) {
+    if (eflag_global) {
       eng_vdwl += h_totals7_(0);
     }
-    if (vflag_in) {
+    if (vflag_global) {
       for (int component = 0; component < 6; ++component) {
         virial[component] += h_totals7_(1 + component);
       }
@@ -698,10 +703,16 @@ void PairNEPAdaptersCUDA::compute(int eflag_in, int vflag_in) {
 
 #ifdef LMP_KOKKOS
 void PairNEPAdaptersCUDA::reverse_kokkos_contributions() {
+  // When Newton is on, LAMMPS itself performs comm->reverse_comm() after
+  // pair->compute() (including spin fm via AtomVecSpinKokkos), so doing a
+  // second reverse_comm here would double-count ghost contributions.
+  if (force->newton) {
+    reverse_per_atom_virial_ = false;
+    return;
+  }
   // Every rank must participate, including ranks with no owned or ghost atoms.
   // Newton-off per-atom virial travels with the force/mforce contribution.
-  reverse_per_atom_virial_ =
-      !force->newton && (vflag_atom || cvflag_atom);
+  reverse_per_atom_virial_ = vflag_atom || cvflag_atom;
   auto* atom_kk = lmp->atomKK;
   const bool reverse_force_comm_on_device =
       lmp->kokkos != nullptr && lmp->kokkos->reverse_comm_classic == 0 &&

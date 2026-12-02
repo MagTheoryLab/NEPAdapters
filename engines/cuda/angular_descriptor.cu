@@ -6,9 +6,12 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 namespace nep_adapters::cuda_backend {
 namespace {
@@ -359,6 +362,9 @@ __device__ __forceinline__ void build_structural_descriptor_core(
         dy,
         dz);
     const float r = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (r >= cutoff_radial) {
+      continue;
+    }
     const float fc = angular_cutoff(cutoff_radial, radial_rcinv, r);
     const float x = 2.0f * (r * radial_rcinv - 1.0f) *
                         (r * radial_rcinv - 1.0f) -
@@ -1080,6 +1086,9 @@ __global__ void build_descriptor_core_subwarp(
         dy,
         dz);
     const float r = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (r >= cutoff_radial) {
+      continue;
+    }
     const float fc = angular_cutoff(cutoff_radial, radial_rcinv, r);
     const float u = r * radial_rcinv - 1.0f;
     const float x = 2.0f * u * u - 1.0f;
@@ -1207,7 +1216,7 @@ __global__ void build_descriptor_core_subwarp(
           dz = f12z[offset];
           r = r12_angular[offset];
         }
-        if (r > 0.0f) {
+        if (r > 0.0f && r < cutoff_angular) {
           const float rinv = 1.0f / r;
           x12 = dx * rinv;
           y12 = dy * rinv;
@@ -1565,8 +1574,8 @@ void build_descriptor_core_from_positions_on_device(
       shared_bytes_per_thread * static_cast<std::size_t>(threads);
   bool needs_shared_memory_optin =
       shared_bytes > kDefaultDynamicSharedMemoryBytes;
+  int device = 0;
   if (needs_shared_memory_optin) {
-    int device = 0;
     check_cuda(
         cudaGetDevice(&device),
         "get CUDA device for descriptor core shared memory");
@@ -1602,16 +1611,25 @@ void build_descriptor_core_from_positions_on_device(
       constexpr int kAngularComponents = decltype(components_tag)::value;
       constexpr int kAngularOrderTile = decltype(order_tile_tag)::value;
       if (needs_shared_memory_optin) {
-        check_cuda(
-            cudaFuncSetAttribute(
-                build_descriptor_core_from_positions<
-                    kBatched,
-                    kHasAngular,
-                    kAngularComponents,
-                    kAngularOrderTile>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                static_cast<int>(shared_bytes)),
-            "configure descriptor core shared memory");
+        static std::mutex attr_mutex;
+        static std::map<std::pair<int, const void*>, std::size_t> configured;
+        const void* kernel = reinterpret_cast<const void*>(
+            build_descriptor_core_from_positions<
+                kBatched,
+                kHasAngular,
+                kAngularComponents,
+                kAngularOrderTile>);
+        std::lock_guard<std::mutex> lock(attr_mutex);
+        auto& high_water = configured[std::make_pair(device, kernel)];
+        if (shared_bytes > high_water) {
+          check_cuda(
+              cudaFuncSetAttribute(
+                  kernel,
+                  cudaFuncAttributeMaxDynamicSharedMemorySize,
+                  static_cast<int>(shared_bytes)),
+              "configure descriptor core shared memory");
+          high_water = shared_bytes;
+        }
       }
       build_descriptor_core_from_positions<
           kBatched,

@@ -919,12 +919,18 @@ bool run_ex_options_and_inplace_type_change_case() {
 
   bool ok = true;
 
-  // 1. Validate struct_size rejection & minimal struct_size acceptance.
+  // 1. Validate struct_size rejection (too small & too large) & minimal struct_size acceptance.
   NepaLammpsDeviceNeighborOptions bad_opts{};
   bad_opts.struct_size = 0;
   if (nepa_find_force_lammps_device_neighbors_ex(model, &input, &bad_opts, &result) !=
       NEPA_STATUS_INVALID_ARGUMENT) {
     std::cerr << "expected INVALID_ARGUMENT for struct_size=0\n";
+    ok = false;
+  }
+  bad_opts.struct_size = sizeof(NepaLammpsDeviceNeighborOptions) + 8;
+  if (nepa_find_force_lammps_device_neighbors_ex(model, &input, &bad_opts, &result) !=
+      NEPA_STATUS_INVALID_ARGUMENT) {
+    std::cerr << "expected INVALID_ARGUMENT for oversized struct_size\n";
     ok = false;
   }
   NepaLammpsDeviceNeighborOptions min_opts{};
@@ -1024,10 +1030,19 @@ bool run_ex_options_and_inplace_type_change_case() {
   check_cuda(cudaStreamSynchronize(stream1), "sync stream1 before destroy");
 
   // 4. Destroy stream1 BEFORE switching to stream2 (verifies model never touches
-  //    caller-destroyed stream handles), run normal + workspace-rebuild calls on
-  //    stream2, then destroy model without caller syncing stream2.
+  //    caller-destroyed stream handles), poison outputs, run normal + workspace-rebuild
+  //    calls on stream2, then destroy model without caller syncing stream2.
   check_cuda(cudaStreamDestroy(stream1), "destroy stream1 before reuse");
   stream1 = nullptr;
+
+  const double poison_e = -999999.0;
+  const std::vector<double> poison_v(18, -888888.0);
+  check_cuda(
+      cudaMemcpyAsync(d_total_potential, &poison_e, sizeof(double), cudaMemcpyHostToDevice, stream2),
+      "poison total_potential");
+  check_cuda(
+      cudaMemcpyAsync(d_virials, poison_v.data(), 18 * sizeof(double), cudaMemcpyHostToDevice, stream2),
+      "poison virials");
 
   NepaLammpsDeviceNeighborOptions opts2{};
   opts2.struct_size = sizeof(opts2);
@@ -1039,6 +1054,9 @@ bool run_ex_options_and_inplace_type_change_case() {
               << nepa_last_error_message() << "\n";
     ok = false;
   }
+  check_cuda(
+      cudaMemcpyAsync(d_total_potential, &poison_e, sizeof(double), cudaMemcpyHostToDevice, stream2),
+      "re-poison total_potential before rebuild");
   result.virials_per_atom9 = d_virials;
   result.virial_atom_stride = 9;
   result.virial_component_stride = 1;
@@ -1050,13 +1068,36 @@ bool run_ex_options_and_inplace_type_change_case() {
   nepa_free_model(model);
   model = nullptr;
   check_cuda(cudaStreamSynchronize(stream2), "sync stream2 after model free");
+  std::vector<double> got_v(18, 0.0);
+  std::vector<double> got_tot_v6(6, 0.0);
   check_cuda(
       cudaMemcpy(&got_e, d_total_potential, sizeof(double), cudaMemcpyDeviceToHost),
       "copy stream2 energy");
+  check_cuda(
+      cudaMemcpy(got_v.data(), d_virials, 18 * sizeof(double), cudaMemcpyDeviceToHost),
+      "copy stream2 virials");
+  check_cuda(
+      cudaMemcpy(got_tot_v6.data(), d_total_virial6, 6 * sizeof(double), cudaMemcpyDeviceToHost),
+      "copy stream2 total virial6");
   if (std::abs(got_e - ref_e_csi) > 1.0e-6) {
     std::cerr << "stream2 rebuild energy mismatch got=" << got_e
               << " expected=" << ref_e_csi << "\n";
     ok = false;
+  }
+  const double sum6[6] = {
+      got_v[0] + got_v[9],
+      got_v[1] + got_v[10],
+      got_v[2] + got_v[11],
+      0.5 * (got_v[3] + got_v[6] + got_v[12] + got_v[15]),
+      0.5 * (got_v[4] + got_v[7] + got_v[13] + got_v[16]),
+      0.5 * (got_v[5] + got_v[8] + got_v[14] + got_v[17]),
+  };
+  for (int c = 0; c < 6; ++c) {
+    if (!std::isfinite(sum6[c]) || std::abs(sum6[c] - got_tot_v6[c]) > 1.0e-5) {
+      std::cerr << "stream2 virial mismatch c=" << c << " sum=" << sum6[c]
+                << " total=" << got_tot_v6[c] << "\n";
+      ok = false;
+    }
   }
 
   cudaStreamDestroy(stream2);
@@ -1330,6 +1371,137 @@ bool run_spin_l4_low_order_case() {
          check_spin_l4_shape("l4s2_soc_c2", 2, 1, 2);
 }
 
+bool run_unfused_zbl_and_edge_cases() {
+  // 1. Unfused ZBL (zbl_outer=2.5 > cutoff_radial=2.0) per-atom virial + ghost total virial.
+  const std::string zbl_path =
+      (std::filesystem::temp_directory_path() / "cuda_lammps_kk_unfused_zbl.nep").string();
+  {
+    std::ofstream out(zbl_path);
+    out << "nep4_zbl 1 C\n"
+        << "zbl 0.5 2.5\n"
+        << "cutoff 2.0 1.0 8 1\n"
+        << "n_max 1 0\n"
+        << "basis_size 2 0\n"
+        << "l_max 0 0 0\n"
+        << "ANN 2 0\n";
+    const double values[] = {
+        0.20, -0.10, 0.05, 0.15,
+        0.01, -0.02,
+        0.30, -0.25,
+        0.04,
+        0.70, -0.15, 0.05, -0.30, 0.20, -0.10, 0.0,
+        0.80, 1.10,
+    };
+    for (double v : values) out << v << "\n";
+  }
+  NepaModel* model = nullptr;
+  if (nepa_load_model("cuda", zbl_path.c_str(), &model) != NEPA_STATUS_OK || !model) {
+    std::cerr << "failed to load unfused ZBL model: " << nepa_last_error_message() << "\n";
+    return false;
+  }
+  bool ok = true;
+  {
+    // Atom 0 (owned) and atom 1 (ghost) separated by 2.2 A (> cutoff_radial=2.0, < zbl_outer=2.5),
+    // so ONLY unfused ZBL contributes force and virial!
+    std::vector<int> ilist = {0};
+    std::vector<int> numneigh = {1, 0};
+    std::vector<int> neighbors = {1, -1};
+    std::vector<int> types = {0, 0};
+    std::vector<double> positions = {0.0, 0.0, 0.0, 2.2, 0.0, 0.0};
+    int* d_ilist = copy_to_device(ilist, "zbl ilist");
+    int* d_numneigh = copy_to_device(numneigh, "zbl numneigh");
+    int* d_neighbors = copy_to_device(neighbors, "zbl neighbors");
+    int* d_types = copy_to_device(types, "zbl types");
+    double* d_positions = copy_to_device(positions, "zbl positions");
+    double *d_f = nullptr, *d_v = nullptr, *d_e = nullptr, *d_v6 = nullptr;
+    check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_f), 6 * sizeof(double)), "zbl f");
+    check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_v), 18 * sizeof(double)), "zbl v");
+    check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_e), sizeof(double)), "zbl e");
+    check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_v6), 6 * sizeof(double)), "zbl v6");
+    NepaLammpsDeviceNeighborInput in{};
+    in.nlocal = 1;
+    in.nall = 2;
+    in.inum = 1;
+    in.max_neighbors = 1;
+    in.neighbor_rows = 2;
+    in.numneigh_length = 2;
+    in.ilist = d_ilist;
+    in.numneigh = d_numneigh;
+    in.neighbors = d_neighbors;
+    in.neighbor_atom_stride = 1;
+    in.neighbor_slot_stride = 1;
+    in.types = d_types;
+    in.positions = d_positions;
+    in.position_atom_stride = 3;
+    in.position_component_stride = 1;
+    NepaLammpsDeviceNeighborResult res{};
+    res.total_potential = d_e;
+    res.total_virial6 = d_v6;
+    res.forces = d_f;
+    res.force_atom_stride = 3;
+    res.force_component_stride = 1;
+    res.virials_per_atom9 = d_v;
+    res.virial_atom_stride = 9;
+    res.virial_component_stride = 1;
+    if (nepa_find_force_lammps_device_neighbors(model, &in, &res) != NEPA_STATUS_OK) {
+      std::cerr << "unfused ZBL device call failed: " << nepa_last_error_message() << "\n";
+      ok = false;
+    } else {
+      std::vector<double> hv(18, 0.0), hv6(6, 0.0);
+      check_cuda(cudaMemcpy(hv.data(), d_v, 18 * sizeof(double), cudaMemcpyDeviceToHost), "copy zbl v");
+      check_cuda(cudaMemcpy(hv6.data(), d_v6, 6 * sizeof(double), cudaMemcpyDeviceToHost), "copy zbl v6");
+      // Ghost atom 1 gets the ZBL per-atom virial; total_virial6[0] gets the center-atom ZBL virial.
+      if (std::abs(hv[9]) <= 1.0e-8 || std::abs(hv6[0]) <= 1.0e-8 ||
+          std::abs((hv[0] + hv[9]) - hv6[0]) > 1.0e-5) {
+        std::cerr << "unfused ZBL virial mismatch v0_xx=" << hv[0]
+                  << " v1_xx=" << hv[9] << " tot_xx=" << hv6[0] << "\n";
+        ok = false;
+      }
+    }
+
+    // 2. type_map == nullptr with invalid model type must fail with INVALID_ARGUMENT.
+    const std::vector<int> bad_types = {0, 5};
+    check_cuda(cudaMemcpy(d_types, bad_types.data(), 2 * sizeof(int), cudaMemcpyHostToDevice), "bad raw types");
+    if (nepa_find_force_lammps_device_neighbors(model, &in, &res) != NEPA_STATUS_INVALID_ARGUMENT) {
+      std::cerr << "expected INVALID_ARGUMENT for invalid raw types with type_map==nullptr\n";
+      ok = false;
+    }
+    check_cuda(cudaMemcpy(d_types, types.data(), 2 * sizeof(int), cudaMemcpyHostToDevice), "restore raw types");
+
+    // 3. max_neighbors == 0 (isolated atom) must succeed cleanly.
+    const std::vector<int> zero_numneigh = {0, 0};
+    check_cuda(cudaMemcpy(d_numneigh, zero_numneigh.data(), 2 * sizeof(int), cudaMemcpyHostToDevice), "zero numneigh");
+    in.max_neighbors = 0;
+    if (nepa_find_force_lammps_device_neighbors(model, &in, &res) != NEPA_STATUS_OK) {
+      std::cerr << "max_neighbors==0 call failed: " << nepa_last_error_message() << "\n";
+      ok = false;
+    }
+
+    // 4. 0 < inum < nlocal must zero inactive local atoms' neighbor counts safely.
+    in.nlocal = 2;
+    in.nall = 2;
+    in.inum = 1;
+    in.max_neighbors = 1;
+    check_cuda(cudaMemcpy(d_numneigh, numneigh.data(), 2 * sizeof(int), cudaMemcpyHostToDevice), "restore numneigh");
+    if (nepa_find_force_lammps_device_neighbors(model, &in, &res) != NEPA_STATUS_OK) {
+      std::cerr << "inum < nlocal call failed: " << nepa_last_error_message() << "\n";
+      ok = false;
+    }
+
+    cudaFree(d_ilist);
+    cudaFree(d_numneigh);
+    cudaFree(d_neighbors);
+    cudaFree(d_types);
+    cudaFree(d_positions);
+    cudaFree(d_f);
+    cudaFree(d_v);
+    cudaFree(d_e);
+    cudaFree(d_v6);
+  }
+  nepa_free_model(model);
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1426,9 +1598,11 @@ int main() {
   const bool ex_and_type_swap_ok = run_ex_options_and_inplace_type_change_case();
   const bool cache_oom_retry_ok = run_neighbor_cache_oom_retry_case();
   const bool spin_l4_low_order_ok = run_spin_l4_low_order_case();
+  const bool unfused_zbl_and_edges_ok = run_unfused_zbl_and_edge_cases();
   return legacy_ok && nolegacy_ok && legacy_after_nolegacy_ok &&
           ghost_virial_ok && zbl_ok && compact_ok &&
-          ex_and_type_swap_ok && cache_oom_retry_ok && spin_l4_low_order_ok ?
+          ex_and_type_swap_ok && cache_oom_retry_ok && spin_l4_low_order_ok &&
+          unfused_zbl_and_edges_ok ?
       EXIT_SUCCESS :
       EXIT_FAILURE;
 }

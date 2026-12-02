@@ -445,7 +445,8 @@ NepaStatus nepa_find_force_lammps_device_neighbors_ex(
     return NEPA_STATUS_INVALID_ARGUMENT;
   }
   if (options != nullptr &&
-      options->struct_size < sizeof(options->struct_size)) {
+      (options->struct_size < sizeof(options->struct_size) ||
+       options->struct_size > sizeof(NepaLammpsDeviceNeighborOptions))) {
     nep_adapters::set_last_error(
         "invalid device LAMMPS neighbor options struct_size");
     return NEPA_STATUS_INVALID_ARGUMENT;

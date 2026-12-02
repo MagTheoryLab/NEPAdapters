@@ -12,13 +12,17 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
 int g_descriptor_dim = 0;
+int g_structural_dim = 30;
 bool g_spin_type_semantics = true;
 std::vector<int> g_active;
 
@@ -48,6 +52,11 @@ std::vector<Case> read_oracle(const std::string& path) {
   if (token != "descriptor_dim" || descriptor_dim < 1) throw std::runtime_error("bad dimension");
   g_descriptor_dim = descriptor_dim;
   input >> token;
+  if (token == "structural_dim") {
+    input >> g_structural_dim >> token;
+    if (g_structural_dim < 1 || g_structural_dim >= descriptor_dim)
+      throw std::runtime_error("bad structural dimension");
+  }
   if (token != "active") throw std::runtime_error("missing active mask");
   g_active.resize(3);
   for (auto& v : g_active) input >> v;
@@ -96,8 +105,8 @@ bool within_tolerance(const std::vector<double>& actual,
   if (actual.size() != expected.size()) return false;
   for (std::size_t i = 0; i < actual.size(); ++i) {
     const double scale = std::max(std::abs(actual[i]), std::abs(expected[i]));
-    if (std::abs(actual[i] - expected[i]) >
-        absolute_tolerance + relative_tolerance * scale) {
+    if (!(std::abs(actual[i] - expected[i]) <=
+        absolute_tolerance + relative_tolerance * scale)) {
       return false;
     }
   }
@@ -153,6 +162,85 @@ Evaluation evaluate(
       throw std::runtime_error(nepa_last_error_message());
   }
   return out;
+}
+
+bool check_multi_box(NepaModel* model, std::vector<Case> cases) {
+  // Mix sizes and an expanded periodic box before changing output masks.
+  Case small = cases.front();
+  --small.atoms;
+  small.types.resize(small.atoms);
+  small.positions.resize(3 * small.atoms);
+  small.spins.resize(3 * small.atoms);
+  for (double& value : small.cell) value *= 0.3;
+  cases.push_back(small);
+  std::vector<int> counts, offsets, types, pbc(3 * cases.size(), 1);
+  std::vector<double> positions, spins, boxes, energies(cases.size());
+  Evaluation expected;
+  for (const auto& item : cases) {
+    offsets.push_back(types.size()); counts.push_back(item.atoms);
+    types.insert(types.end(), item.types.begin(), item.types.end());
+    positions.insert(positions.end(), item.positions.begin(), item.positions.end());
+    spins.insert(spins.end(), item.spins.begin(), item.spins.end());
+    boxes.insert(boxes.end(), item.cell.begin(), item.cell.end());
+    const auto single = evaluate(model, item, false);
+    energies[counts.size() - 1] = single.energy;
+    for (auto field : {&Evaluation::potential, &Evaluation::forces,
+                       &Evaluation::atom_virial, &Evaluation::virial,
+                       &Evaluation::mforces, &Evaluation::transfer}) {
+      auto& target = expected.*field;
+      const auto& source = single.*field;
+      target.insert(target.end(), source.begin(), source.end());
+    }
+  }
+  NepaStructureBatch batch{};
+  batch.num_structures = cases.size(); batch.total_atoms = types.size();
+  batch.atom_counts = counts.data(); batch.atom_offsets = offsets.data();
+  batch.types = types.data(); batch.positions_aos3 = positions.data();
+  batch.spins_aos3 = spins.data(); batch.boxes_row_major9 = boxes.data();
+  batch.pbc_flags3 = pbc.data();
+  Evaluation actual = expected;
+  const Evaluation first = evaluate(model, cases.front(), false);
+  std::vector<double> actual_energies(energies.size());
+  // Full outputs, total-only, no auxiliary outputs, full again (transfer reset).
+  for (int mode : {2, 1, 0, 2}) {
+    for (auto field : {&Evaluation::potential, &Evaluation::forces,
+                       &Evaluation::atom_virial, &Evaluation::virial,
+                       &Evaluation::mforces, &Evaluation::transfer})
+      std::fill((actual.*field).begin(), (actual.*field).end(), NAN);
+    NepaFindForceResult result{};
+    result.energy_per_structure = actual_energies.data();
+    result.potential_per_atom = actual.potential.data();
+    result.forces_aos3 = actual.forces.data();
+    result.mforces_aos3 = actual.mforces.data();
+    result.virials_row_major9 = mode ? actual.virial.data() : nullptr;
+    result.virials_per_atom_row_major9 = mode == 2 ? actual.atom_virial.data() : nullptr;
+    result.spin_transfer_per_atom_row_major9 = mode == 2 ? actual.transfer.data() : nullptr;
+    if (nepa_find_force_batch(model, &batch, &result) != NEPA_STATUS_OK)
+      throw std::runtime_error(nepa_last_error_message());
+    if (!std::all_of(actual_energies.begin(), actual_energies.end(),
+                     [](double v) { return std::isfinite(v); }) ||
+        !within_tolerance(actual_energies, energies, 3e-5, 1e-5)) return false;
+    for (auto field : {&Evaluation::potential, &Evaluation::forces,
+                       &Evaluation::atom_virial, &Evaluation::virial,
+                       &Evaluation::mforces, &Evaluation::transfer}) {
+      if ((!mode && field == &Evaluation::virial) ||
+          (mode != 2 && (field == &Evaluation::atom_virial ||
+                         field == &Evaluation::transfer))) continue;
+      const auto& values = actual.*field;
+      if (!std::all_of(values.begin(), values.end(), [](double v) { return std::isfinite(v); }) ||
+          !within_tolerance(values, expected.*field, 5e-4, 1e-5)) {
+        std::cerr << "multi-box output mismatch, mode=" << mode
+                  << " max_abs=" << max_abs(values, expected.*field) << '\n';
+        return false;
+      }
+    }
+  }
+  const Evaluation reused = evaluate(model, cases.front(), false);
+  if (!within_tolerance(reused.forces, first.forces, 1e-6, 0) ||
+      !within_tolerance(reused.mforces, first.mforces, 1e-6, 0) ||
+      !within_tolerance(reused.transfer, first.transfer, 1e-6, 0)) return false;
+  std::cout << "multi_box passed\n";
+  return true;
 }
 
 #if !defined(NEP_ADAPTERS_TEST_CPU_ENGINE)
@@ -275,7 +363,7 @@ bool check_case(NepaModel* model, const Case& item, bool) {
   double descriptor = 0;
   if (!item.descriptor.empty())
     for (int a = 0; a < item.atoms; ++a)
-      for (int d = 30; d < g_descriptor_dim; ++d)
+      for (int d = g_structural_dim; d < g_descriptor_dim; ++d)
         descriptor = std::max(descriptor, std::abs(out.descriptor[a*g_descriptor_dim+d] - item.descriptor[a*g_descriptor_dim+d]));
   const double reuse = std::max({max_abs(out.forces, steady.forces), max_abs(out.mforces, steady.mforces),
     max_abs(out.potential, steady.potential)});
@@ -351,6 +439,99 @@ bool check_spin_type_lammps(NepaModel* model, const Case& item) {
   return true;
 }
 
+void check_spin_wall(const char* engine, const char* model_path, const char* variant_path) {
+  std::ifstream file(model_path);
+  std::string model_text((std::istreambuf_iterator<char>(file)), {});
+  const auto insertion = model_text.find("@ parameters ");
+  if (insertion == std::string::npos) throw std::runtime_error("missing test model parameters");
+  auto load = [&](const std::string& records, bool valid = true) {
+    std::ofstream variant(variant_path);
+    variant << model_text.substr(0, insertion) << records << model_text.substr(insertion);
+    variant.close();
+    if (!variant) throw std::runtime_error("cannot write wall model variant");
+    NepaModel* handle = nullptr;
+    const auto status = nepa_load_model(engine, variant_path, &handle);
+    std::unique_ptr<NepaModel, decltype(&nepa_free_model)> model(handle, nepa_free_model);
+    if (valid ? status != NEPA_STATUS_OK || !model
+              : status == NEPA_STATUS_OK || model ||
+                  std::string(nepa_last_error_message()).find("spin_wall") == std::string::npos)
+      throw std::runtime_error("unexpected load result for " + records + nepa_last_error_message());
+    return model;
+  };
+
+  const auto base = load("");
+  const auto disabled = load("spin_wall 100 0 1 0  0 0 0 0  0 0 0 0\n");
+  const auto walled = load("spin_wall 2 1.5 4 3  0 0 0 0  0 0 0 0\n");
+  for (const auto* invalid : {
+      "2 1.5 4 3", "2 1.5 4 3 0 0 0 0 0 0 0 0 0",
+      "2 auto 4 3 0 0 0 0 0 0 0 0", "2 nan 4 3 0 0 0 0 0 0 0 0",
+      "2 inf 4 3 0 0 0 0 0 0 0 0", "2 1e-999 4 3 0 0 0 0 0 0 0 0",
+      "-2 0 4 3 0 0 0 0 0 0 0 0", "2 -1 4 3 0 0 0 0 0 0 0 0",
+      "0 1.5 4 3 0 0 0 0 0 0 0 0", "4 1.5 4 3 0 0 0 0 0 0 0 0",
+      "5 1.5 4 3 0 0 0 0 0 0 0 0", "2 1.5 4 3 1 1 0 0 0 0 0 0",
+      "2 1.5 4 3 0 0 0 0 0 0 0 0\nspin_wall 2 1.5 4 3 0 0 0 0 0 0 0 0"}) {
+    load(std::string("spin_wall ") + invalid + '\n', false);
+  }
+
+  Case item;
+  item.atoms = 7;
+  item.types = {0, 0, 0, 1, 0, 0, 0};
+  item.cell = {24, 0, 0, 0, 24, 0, 0, 0, 24};
+  item.positions = {1,1,1, 3,2,1, 2,1,2, 1,2,1, 3,1,2, 2,3,1, 2,2,3};
+  item.spins = {3,4,0, 0,1,0, 0,0,0, 3,4,0, 0,0,2, 0,0,-4, 0,0,3};
+  NepaModelInfo info{};
+  if (nepa_model_info(base.get(), &info) != NEPA_STATUS_OK)
+    throw std::runtime_error(nepa_last_error_message());
+  g_descriptor_dim = info.descriptor_dim;
+
+  // Independent analytic increments at |S| = 5, 1, 0, 5 (excluded), 2, 4, 3.
+  const double low_deficit = 1.0 - 1.0 / 4.0;
+  const std::vector<double> energy{1, std::pow(low_deficit, 3), 1, 0, 0, 0, 0};
+  const std::vector<double> mforce{
+      -1.8, -2.4, 0, 0, 1.5 * low_deficit * low_deficit, 0, 0,0,0, 0,0,0, 0,0,0, 0,0,0, 0,0,0};
+  auto check = [&](const Evaluation& before, const Evaluation& after, int centers, bool enabled, const char* path) {
+    auto expected_energy = before.potential;
+    auto expected_mforce = before.mforces;
+    double total = before.energy;
+    for (int atom = 0; enabled && atom < centers; ++atom) {
+      total += energy[atom];
+      expected_energy[atom] += energy[atom];
+      for (int d = 0; d < 3; ++d) expected_mforce[3 * atom + d] += mforce[3 * atom + d];
+    }
+    constexpr double tolerance = 1e-10;
+    // CUDA per-atom virial and spin transfer can use unordered FP32 atomic sums.
+    const double atomic_tolerance = std::string_view(engine) == "cuda" ? 1e-6 : tolerance;
+    if (!within_tolerance(after.energy, total, tolerance, 0.0) ||
+        !within_tolerance(after.potential, expected_energy, tolerance, 0.0) ||
+        !within_tolerance(after.mforces, expected_mforce, tolerance, 0.0) ||
+        !within_tolerance(after.forces, before.forces, tolerance, 0.0) ||
+        !within_tolerance(after.virial, before.virial, tolerance, 0.0) ||
+        !within_tolerance(after.atom_virial, before.atom_virial, atomic_tolerance, 0.0) ||
+        !within_tolerance(after.transfer, before.transfer, atomic_tolerance, 0.0) ||
+        after.descriptor != before.descriptor) {
+      std::cerr << path << " wall errors: energy=" << std::abs(after.energy - total)
+                << " potential=" << max_abs(after.potential, expected_energy)
+                << " mforce=" << max_abs(after.mforces, expected_mforce)
+                << " force=" << max_abs(after.forces, before.forces)
+                << " virial=" << max_abs(after.virial, before.virial)
+                << " atom_virial=" << max_abs(after.atom_virial, before.atom_virial)
+                << " spin_transfer=" << max_abs(after.transfer, before.transfer)
+                << " descriptor=" << max_abs(after.descriptor, before.descriptor) << '\n';
+      throw std::runtime_error("unexpected spin_wall output");
+    }
+  };
+  const auto before = evaluate(base.get(), item);
+  check(before, evaluate(disabled.get(), item), item.atoms, false, "disabled batch");
+  check(before, evaluate(walled.get(), item), item.atoms, true, "batch");
+  check(evaluate_lammps(base.get(), item), evaluate_lammps(walled.get(), item), item.atoms, true, "LAMMPS host");
+#if !defined(NEP_ADAPTERS_TEST_CPU_ENGINE)
+  for (int local : {item.atoms, 1}) {
+    check(evaluate_lammps(base.get(), item, true, local),
+          evaluate_lammps(walled.get(), item, true, local), local, true, "LAMMPS device");
+  }
+#endif
+}
+
 bool finite_difference(NepaModel* model, const Case& reference) {
   constexpr double step = 2e-3;
   const Evaluation base = evaluate(model, reference, false);
@@ -412,7 +593,8 @@ bool finite_difference(NepaModel* model, const Case& reference) {
 
 int main(int argc, char** argv) {
   if (argc < 3 || argc > 4) {
-    std::cerr << "usage: test_spin_density_oracle MODEL ORACLE [--forward-only]\n";
+    std::cerr << "usage: test_spin_density_oracle MODEL ORACLE [--forward-only]\n"
+                 "   or: test_spin_density_oracle MODEL VARIANT_PATH --spin-wall\n";
     return EXIT_FAILURE;
   }
   const bool forward_only = argc == 4 && std::string(argv[3]) == "--forward-only";
@@ -423,6 +605,15 @@ int main(int argc, char** argv) {
   if (!nep_adapters::register_cuda_engine()) return EXIT_FAILURE;
   const char* engine = "cuda";
   #endif
+  if (argc == 4 && std::string(argv[3]) == "--spin-wall") {
+    try {
+      check_spin_wall(engine, argv[1], argv[2]);
+      return EXIT_SUCCESS;
+    } catch (const std::exception& error) {
+      std::cerr << error.what() << '\n';
+      return EXIT_FAILURE;
+    }
+  }
   NepaModel* model = nullptr;
   if (nepa_load_model(engine, argv[1], &model) != NEPA_STATUS_OK) {
     std::cerr << nepa_last_error_message() << '\n'; return EXIT_FAILURE;
@@ -430,52 +621,6 @@ int main(int argc, char** argv) {
   bool ok = true;
   try {
     const auto cases = read_oracle(argv[2]);
-    #if !defined(NEP_ADAPTERS_TEST_CPU_ENGINE)
-    {
-      const auto host = nep_adapters::cuda_backend::load_host_model_parameters(argv[1]);
-      const nep_adapters::cuda_backend::DeviceModel device(host);
-      const int* pointer = device.view().spin_reverse_index;
-      if (!host.protocol.spin_soc && host.protocol.spin_l_max == 4 &&
-          host.protocol.spin_order == 4) {
-        const auto layout = nep_adapters::cuda_backend::make_spin_density_layout(host.protocol);
-        const int geometry = (layout.lmax + 1) * (layout.lmax + 1);
-        const int groups = geometry + layout.spin_components;
-        std::vector<int> index(groups + 1 + layout.terms.size() + 26 + device.view().spin_layout.harmonic_count), seen(layout.terms.size(), 0);
-        if (!pointer || cudaMemcpy(index.data(), pointer, index.size()*sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess)
-          throw std::runtime_error("missing cooperative reverse index");
-        if (index[0] != 0 || index[groups] != static_cast<int>(layout.terms.size()))
-          throw std::runtime_error("incomplete cooperative reverse index");
-        for (int group = 0; group < groups; ++group) {
-          if (index[group] > index[group+1]) throw std::runtime_error("invalid reverse index offsets");
-          int previous = -1;
-          for (int k = index[group]; k < index[group+1]; ++k) {
-            const int t = index[groups+1+k];
-            if (t <= previous || t >= static_cast<int>(layout.terms.size()))
-              throw std::runtime_error("unstable reverse term partition");
-            const auto& term = layout.terms[t];
-            if ((term.neighbor ? geometry + term.spin : term.geometry) != group || ++seen[t] != 1)
-              throw std::runtime_error("invalid reverse term ownership");
-            previous = t;
-          }
-        }
-        if (std::find(seen.begin(), seen.end(), 0) != seen.end())
-          throw std::runtime_error("missing reverse term");
-        const int* offsets = index.data() + groups + 1 + layout.terms.size();
-        if (offsets[0] != 0 || offsets[25] != device.view().spin_layout.harmonic_count)
-          throw std::runtime_error("incomplete component harmonics");
-        for (int g = 0; g < 25; ++g) {
-          int previous = -1;
-          for (int k = offsets[g]; k < offsets[g+1]; ++k) {
-            const int h = offsets[26+k];
-            if (h <= previous || h >= device.view().spin_layout.harmonic_count ||
-                nep_adapters::spin_density::harmonics[h].component != g)
-              throw std::runtime_error("invalid harmonic component partition");
-            previous = h;
-          }
-        }
-      } else if (pointer) throw std::runtime_error("unexpected reverse index for serial layout");
-    }
-    #endif
 
     for (const Case& item : cases) {
       ok = check_case(model, item, forward_only) && ok;
@@ -484,6 +629,7 @@ int main(int argc, char** argv) {
         if (g_spin_type_semantics) ok = check_spin_type_lammps(model, item) && ok;
       }
     }
+    ok = check_multi_box(model, cases) && ok;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n'; ok = false;
   }

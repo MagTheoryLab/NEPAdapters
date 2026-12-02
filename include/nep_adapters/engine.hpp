@@ -123,6 +123,10 @@ class Model {
       const NepaLammpsDeviceNeighborOptions* options,
       NepaLammpsDeviceNeighborResult& result) {
     if (options != nullptr) {
+      if (options->struct_size < sizeof(options->struct_size) ||
+          options->struct_size > sizeof(NepaLammpsDeviceNeighborOptions)) {
+        return NEPA_STATUS_INVALID_ARGUMENT;
+      }
       const bool has_stream =
           options->struct_size >=
               offsetof(NepaLammpsDeviceNeighborOptions, stream) +

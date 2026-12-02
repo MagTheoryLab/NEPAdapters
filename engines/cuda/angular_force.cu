@@ -863,6 +863,9 @@ __device__ __forceinline__ void evaluate_angular_radial_response(
     const Coefficients& coefficients,
     float (&gn)[NCount],
     float (&gnp)[NCount]) {
+  if (r >= cutoff_angular) {
+    return;
+  }
   float fc = 0.0f;
   float fcp = 0.0f;
   find_fc_and_fcp(cutoff_angular, rcinv, r, fc, fcp);

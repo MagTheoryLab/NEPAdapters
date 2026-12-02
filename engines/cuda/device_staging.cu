@@ -4,8 +4,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nep_adapters::cuda_backend {
@@ -22,12 +26,66 @@ constexpr int kLammpsOverflowInputRowCount = 1 << 3;
 constexpr int kLammpsOverflowNeighborIndex = 1 << 4;
 constexpr int kLammpsOverflowRadialCapacity = 1 << 5;
 constexpr int kLammpsOverflowAngularCapacity = 1 << 6;
+constexpr std::size_t kDefaultDynamicSharedMemoryBytes = 48 * 1024;
 void check_cuda(cudaError_t status, const char* action) {
   if (status != cudaSuccess) {
     (void)cudaGetLastError();
     throw std::runtime_error(
         std::string(action) + ": " + cudaGetErrorString(status));
   }
+}
+
+void configure_staging_shared_memory(
+    const void* kernel,
+    int preferred_warps,
+    std::size_t ints_per_warp,
+    int& out_warps,
+    std::size_t& out_shared_bytes) {
+  int warps = preferred_warps;
+  std::size_t shared_bytes =
+      static_cast<std::size_t>(warps) * ints_per_warp * sizeof(int);
+  if (shared_bytes <= kDefaultDynamicSharedMemoryBytes) {
+    out_warps = warps;
+    out_shared_bytes = shared_bytes;
+    return;
+  }
+
+  int device = 0;
+  check_cuda(cudaGetDevice(&device), "get CUDA device for LAMMPS staging");
+  cudaDeviceProp properties{};
+  check_cuda(
+      cudaGetDeviceProperties(&properties, device),
+      "get CUDA properties for LAMMPS staging");
+  const std::size_t shared_limit = std::max(
+      static_cast<std::size_t>(properties.sharedMemPerBlock),
+      static_cast<std::size_t>(properties.sharedMemPerBlockOptin));
+  while (warps > 1 && shared_bytes > shared_limit) {
+    warps /= 2;
+    shared_bytes =
+        static_cast<std::size_t>(warps) * ints_per_warp * sizeof(int);
+  }
+  if (shared_bytes > shared_limit) {
+    throw std::runtime_error(
+        "device LAMMPS neighbor staging exceeds CUDA shared-memory capacity");
+  }
+  if (shared_bytes > kDefaultDynamicSharedMemoryBytes) {
+    static std::mutex attr_mutex;
+    static std::map<std::pair<int, const void*>, std::size_t> configured;
+    std::lock_guard<std::mutex> lock(attr_mutex);
+    const auto key = std::make_pair(device, kernel);
+    auto& high_water = configured[key];
+    if (shared_bytes > high_water) {
+      check_cuda(
+          cudaFuncSetAttribute(
+              kernel,
+              cudaFuncAttributeMaxDynamicSharedMemorySize,
+              static_cast<int>(shared_bytes)),
+          "configure device LAMMPS staging shared memory");
+      high_water = shared_bytes;
+    }
+  }
+  out_warps = warps;
+  out_shared_bytes = shared_bytes;
 }
 
 void require(bool condition, const char* message) {
@@ -239,6 +297,23 @@ __global__ void stage_lammps_device_types(
   mapped_types[atom] = mapped_type;
 }
 
+__global__ void validate_lammps_device_types(
+    int atom_count,
+    const int* types,
+    int num_model_types,
+    int* overflow) {
+  const int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  if (atom >= atom_count) {
+    return;
+  }
+  const int model_type = types[atom];
+  if (model_type < 0 || model_type >= num_model_types) {
+    if (overflow != nullptr) {
+      atomicOr(overflow, kLammpsOverflowTypeRange);
+    }
+  }
+}
+
 __global__ void stage_lammps_device_neighbors_dual_slot_major(
     int active_count,
     int atom_stride,
@@ -267,14 +342,15 @@ __global__ void stage_lammps_device_neighbors_dual_slot_major(
     int* angular_neighbors,
     int* overflow) {
   extern __shared__ int neighbor_tile[];
+  const int warps_per_block = blockDim.x / kWarpSize;
   int* radial_tile = neighbor_tile;
-  int* angular_tile = radial_tile + kStagingWarpsPerBlock * radial_capacity;
+  int* angular_tile = radial_tile + warps_per_block * radial_capacity;
   int* radial_tile_counts =
-      angular_tile + (stage_angular ? kStagingWarpsPerBlock * angular_capacity : 0);
-  int* angular_tile_counts = radial_tile_counts + kStagingWarpsPerBlock;
+      angular_tile + (stage_angular ? warps_per_block * angular_capacity : 0);
+  int* angular_tile_counts = radial_tile_counts + warps_per_block;
   const int lane = threadIdx.x & (kWarpSize - 1);
   const int warp = threadIdx.x / kWarpSize;
-  const int active = blockIdx.x * kStagingWarpsPerBlock + warp;
+  const int active = blockIdx.x * warps_per_block + warp;
   const bool has_active = active < active_count;
   const int atom = has_active ? active_atom_indices[active] : 0;
   bool valid_row = has_active && atom >= 0 && atom < local_atom_count;
@@ -321,9 +397,12 @@ __global__ void stage_lammps_device_neighbors_dual_slot_major(
     bool valid_neighbor = false;
     double distance_sq = 0.0;
     if (slot < safe_count) {
-      neighbor =
-          neighbors[atom * neighbor_atom_stride + slot * neighbor_slot_stride] &
-          kLammpsNeighborMask;
+      const std::size_t neighbor_index =
+          static_cast<std::size_t>(atom) *
+              static_cast<std::size_t>(neighbor_atom_stride) +
+          static_cast<std::size_t>(slot) *
+              static_cast<std::size_t>(neighbor_slot_stride);
+      neighbor = neighbors[neighbor_index] & kLammpsNeighborMask;
       valid_neighbor = neighbor != atom && neighbor >= 0 && neighbor < valid_atom_count;
     }
     if (check_overflow && slot < safe_count && neighbor != atom && !valid_neighbor) {
@@ -384,7 +463,7 @@ __global__ void stage_lammps_device_neighbors_dual_slot_major(
 
   int max_warp_radial = 0;
   int max_warp_angular = 0;
-  for (int w = 0; w < kStagingWarpsPerBlock; ++w) {
+  for (int w = 0; w < warps_per_block; ++w) {
     if (radial_tile_counts[w] > max_warp_radial) {
       max_warp_radial = radial_tile_counts[w];
     }
@@ -393,26 +472,30 @@ __global__ void stage_lammps_device_neighbors_dual_slot_major(
     }
   }
 
-  const int radial_tile_items = kStagingWarpsPerBlock * max_warp_radial;
+  const int radial_tile_items = warps_per_block * max_warp_radial;
   for (int item = threadIdx.x; item < radial_tile_items; item += blockDim.x) {
-    const int slot = item / kStagingWarpsPerBlock;
-    const int tile_warp = item - slot * kStagingWarpsPerBlock;
-    const int tile_active = blockIdx.x * kStagingWarpsPerBlock + tile_warp;
+    const int slot = item / warps_per_block;
+    const int tile_warp = item - slot * warps_per_block;
+    const int tile_active = blockIdx.x * warps_per_block + tile_warp;
     if (tile_active < active_count && slot < radial_tile_counts[tile_warp]) {
       const int tile_atom = active_atom_indices[tile_active];
-      radial_neighbors[tile_atom + atom_stride * slot] =
+      radial_neighbors[
+          static_cast<std::size_t>(tile_atom) +
+          static_cast<std::size_t>(atom_stride) * static_cast<std::size_t>(slot)] =
           radial_tile[tile_warp * radial_capacity + slot];
     }
   }
   if (stage_angular) {
-    const int angular_tile_items = kStagingWarpsPerBlock * max_warp_angular;
+    const int angular_tile_items = warps_per_block * max_warp_angular;
     for (int item = threadIdx.x; item < angular_tile_items; item += blockDim.x) {
-      const int slot = item / kStagingWarpsPerBlock;
-      const int tile_warp = item - slot * kStagingWarpsPerBlock;
-      const int tile_active = blockIdx.x * kStagingWarpsPerBlock + tile_warp;
+      const int slot = item / warps_per_block;
+      const int tile_warp = item - slot * warps_per_block;
+      const int tile_active = blockIdx.x * warps_per_block + tile_warp;
       if (tile_active < active_count && slot < angular_tile_counts[tile_warp]) {
         const int tile_atom = active_atom_indices[tile_active];
-        angular_neighbors[tile_atom + atom_stride * slot] =
+        angular_neighbors[
+            static_cast<std::size_t>(tile_atom) +
+            static_cast<std::size_t>(atom_stride) * static_cast<std::size_t>(slot)] =
             angular_tile[tile_warp * angular_capacity + slot];
       }
     }
@@ -495,10 +578,16 @@ __global__ void build_cached_lammps_candidates(
   int out_count = 0;
   int prev_type = -1;
   bool needs_sort = false;
-  const int row_base = atom * neighbor_atom_stride;
+  const std::size_t row_base =
+      static_cast<std::size_t>(atom) *
+      static_cast<std::size_t>(neighbor_atom_stride);
   for (int slot = 0; slot < safe_count; ++slot) {
     const int neighbor =
-        neighbors[row_base + slot * neighbor_slot_stride] & kLammpsNeighborMask;
+        neighbors[
+            row_base +
+            static_cast<std::size_t>(slot) *
+                static_cast<std::size_t>(neighbor_slot_stride)] &
+        kLammpsNeighborMask;
     if (neighbor == atom) {
       continue;
     }
@@ -569,15 +658,16 @@ __global__ void filter_cached_lammps_candidates_warp(
     int* __restrict__ angular_neighbors,
     int* __restrict__ overflow) {
   extern __shared__ int neighbor_tile[];
+  const int warps_per_block = blockDim.x / kWarpSize;
   int* radial_tile = neighbor_tile;
-  int* angular_tile = radial_tile + kCacheFilterWarpsPerBlock * radial_capacity;
+  int* angular_tile = radial_tile + warps_per_block * radial_capacity;
   int* radial_tile_counts =
-      angular_tile + (stage_angular ? kCacheFilterWarpsPerBlock * angular_capacity : 0);
-  int* angular_tile_counts = radial_tile_counts + kCacheFilterWarpsPerBlock;
+      angular_tile + (stage_angular ? warps_per_block * angular_capacity : 0);
+  int* angular_tile_counts = radial_tile_counts + warps_per_block;
 
   const int lane = threadIdx.x & (kWarpSize - 1);
   const int warp = threadIdx.x / kWarpSize;
-  const int active = blockIdx.x * kCacheFilterWarpsPerBlock + warp;
+  const int active = blockIdx.x * warps_per_block + warp;
   const bool has_active = active < active_count;
   const int atom = has_active ? active_atom_indices[active] : 0;
   const int count = has_active ? cand_counts[atom] : 0;
@@ -667,8 +757,7 @@ __global__ void filter_cached_lammps_candidates_warp(
 
   int max_warp_radial = 0;
   int max_warp_angular = 0;
-#pragma unroll
-  for (int w = 0; w < kCacheFilterWarpsPerBlock; ++w) {
+  for (int w = 0; w < warps_per_block; ++w) {
     if (radial_tile_counts[w] > max_warp_radial) {
       max_warp_radial = radial_tile_counts[w];
     }
@@ -677,26 +766,30 @@ __global__ void filter_cached_lammps_candidates_warp(
     }
   }
 
-  const int radial_tile_items = kCacheFilterWarpsPerBlock * max_warp_radial;
+  const int radial_tile_items = warps_per_block * max_warp_radial;
   for (int item = threadIdx.x; item < radial_tile_items; item += blockDim.x) {
-    const int slot = item / kCacheFilterWarpsPerBlock;
-    const int tile_warp = item - slot * kCacheFilterWarpsPerBlock;
+    const int slot = item / warps_per_block;
+    const int tile_warp = item - slot * warps_per_block;
     if (slot < radial_tile_counts[tile_warp]) {
       const int tile_atom =
-          active_atom_indices[blockIdx.x * kCacheFilterWarpsPerBlock + tile_warp];
-      radial_neighbors[tile_atom + atom_stride * slot] =
+          active_atom_indices[blockIdx.x * warps_per_block + tile_warp];
+      radial_neighbors[
+          static_cast<std::size_t>(tile_atom) +
+          static_cast<std::size_t>(atom_stride) * static_cast<std::size_t>(slot)] =
           radial_tile[tile_warp * radial_capacity + slot];
     }
   }
   if (stage_angular) {
-    const int angular_tile_items = kCacheFilterWarpsPerBlock * max_warp_angular;
+    const int angular_tile_items = warps_per_block * max_warp_angular;
     for (int item = threadIdx.x; item < angular_tile_items; item += blockDim.x) {
-      const int slot = item / kCacheFilterWarpsPerBlock;
-      const int tile_warp = item - slot * kCacheFilterWarpsPerBlock;
+      const int slot = item / warps_per_block;
+      const int tile_warp = item - slot * warps_per_block;
       if (slot < angular_tile_counts[tile_warp]) {
         const int tile_atom =
-            active_atom_indices[blockIdx.x * kCacheFilterWarpsPerBlock + tile_warp];
-        angular_neighbors[tile_atom + atom_stride * slot] =
+            active_atom_indices[blockIdx.x * warps_per_block + tile_warp];
+        angular_neighbors[
+            static_cast<std::size_t>(tile_atom) +
+            static_cast<std::size_t>(atom_stride) * static_cast<std::size_t>(slot)] =
             angular_tile[tile_warp * angular_capacity + slot];
       }
     }
@@ -1155,6 +1248,9 @@ void LammpsDeviceNeighborCache::ensure_capacity(
     std::size_t required_atoms,
     int required_cand,
     cudaStream_t stream) {
+  require(
+      required_cand <= std::numeric_limits<int>::max() - 16,
+      "candidate neighbor capacity exceeds int range");
   const int target_cand = std::max(1, required_cand);
   if (max_cand_device == nullptr) {
     check_cuda(
@@ -1202,18 +1298,27 @@ void LammpsDeviceNeighborCache::ensure_capacity(
     cand_capacity = 0;
 
     const int padded_cand = target_cand + 16;
+    int* new_counts = nullptr;
+    int* new_slots = nullptr;
     check_cuda(
         cudaMalloc(
-            reinterpret_cast<void**>(&cand_counts),
+            reinterpret_cast<void**>(&new_counts),
             required_atoms * sizeof(int)),
         "allocate cached candidate counts");
+    try {
+      check_cuda(
+          cudaMalloc(
+              reinterpret_cast<void**>(&new_slots),
+              required_atoms * static_cast<std::size_t>(padded_cand) *
+                  sizeof(int)),
+          "allocate cached candidate slot-major neighbors");
+    } catch (...) {
+      cudaFree(new_counts);
+      throw;
+    }
+    cand_counts = new_counts;
+    cand_slot_major = new_slots;
     atom_capacity = required_atoms;
-    check_cuda(
-        cudaMalloc(
-            reinterpret_cast<void**>(&cand_slot_major),
-            atom_capacity * static_cast<std::size_t>(padded_cand) *
-                sizeof(int)),
-        "allocate cached candidate slot-major neighbors");
     cand_capacity = padded_cand;
     return;
   }
@@ -1379,19 +1484,41 @@ void stage_lammps_device_neighbors_on_device(
       std::max(protocol.cutoff_neighbor, protocol.zbl_outer);
   const double angular_cutoff_sq =
       protocol.cutoff_angular * protocol.cutoff_angular;
+  const std::size_t ints_per_warp =
+      static_cast<std::size_t>(protocol.neighbor_capacity_radial) +
+      (stage_angular ? static_cast<std::size_t>(protocol.neighbor_capacity_angular) : 0) +
+      2;
+
+  if (input.inum != input.nlocal && input.nlocal > 0) {
+    check_cuda(
+        cudaMemsetAsync(
+            view.nn_radial,
+            0,
+            static_cast<std::size_t>(input.nlocal) * sizeof(int),
+            stream),
+        "zero device LAMMPS radial neighbor counts");
+    if (stage_angular) {
+      check_cuda(
+          cudaMemsetAsync(
+              view.nn_angular,
+              0,
+              static_cast<std::size_t>(input.nlocal) * sizeof(int),
+              stream),
+          "zero device LAMMPS angular neighbor counts");
+    }
+  }
 
   if (cache_hit) {
     const bool need_filter_overflow_check =
         cache->cached_max_cand > protocol.neighbor_capacity_radial ||
         (stage_angular &&
          cache->cached_max_cand > protocol.neighbor_capacity_angular);
-    const bool check_types_only =
-        input.type_map != nullptr && !need_filter_overflow_check;
+    const bool check_types_only = !need_filter_overflow_check;
     if (need_filter_overflow_check) {
       check_cuda(
           cudaMemsetAsync(view.neighbor_overflow, 0, 3 * sizeof(int), stream),
           "zero device LAMMPS cached filter overflow");
-    } else if (check_types_only) {
+    } else {
       check_cuda(
           cudaMemsetAsync(view.neighbor_overflow, 0, sizeof(int), stream),
           "zero device LAMMPS cached type overflow");
@@ -1410,21 +1537,27 @@ void stage_lammps_device_neighbors_on_device(
           view.types,
           view.neighbor_overflow);
       check_cuda(cudaGetLastError(), "stage device LAMMPS types");
-      if (check_types_only) {
-        check_cuda(
-            cudaMemcpyAsync(
-                cache->host_overflow_pinned,
-                view.neighbor_overflow,
-                sizeof(int),
-                cudaMemcpyDeviceToHost,
-                stream),
-            "copy device LAMMPS type overflow");
-        check_cuda(
-            cudaEventRecord(cache->type_check_event, stream),
-            "record device LAMMPS type overflow event");
-      }
     } else {
+      validate_lammps_device_types<<<atom_blocks, kBlockSize, 0, stream>>>(
+          input.nall,
+          input.types,
+          protocol.num_types,
+          view.neighbor_overflow);
+      check_cuda(cudaGetLastError(), "validate device LAMMPS types");
       workspace.override_types(const_cast<int*>(input.types));
+    }
+    if (check_types_only) {
+      check_cuda(
+          cudaMemcpyAsync(
+              cache->host_overflow_pinned,
+              view.neighbor_overflow,
+              sizeof(int),
+              cudaMemcpyDeviceToHost,
+              stream),
+          "copy device LAMMPS type overflow");
+      check_cuda(
+          cudaEventRecord(cache->type_check_event, stream),
+          "record device LAMMPS type overflow event");
     }
 
     if (input.position_atom_stride == 1 &&
@@ -1460,20 +1593,19 @@ void stage_lammps_device_neighbors_on_device(
       check_cuda(cudaGetLastError(), "stage device LAMMPS spins");
     }
 
-    const int filter_blocks =
-        (input.inum + kCacheFilterWarpsPerBlock - 1) / kCacheFilterWarpsPerBlock;
-    const std::size_t filter_tile_ints =
-        kCacheFilterWarpsPerBlock *
-            static_cast<std::size_t>(protocol.neighbor_capacity_radial) +
-        (stage_angular
-             ? kCacheFilterWarpsPerBlock *
-                 static_cast<std::size_t>(protocol.neighbor_capacity_angular)
-             : 0) +
-        2 * kCacheFilterWarpsPerBlock;
+    int filter_warps = kCacheFilterWarpsPerBlock;
+    std::size_t filter_shared_bytes = 0;
+    configure_staging_shared_memory(
+        reinterpret_cast<const void*>(filter_cached_lammps_candidates_warp),
+        kCacheFilterWarpsPerBlock,
+        ints_per_warp,
+        filter_warps,
+        filter_shared_bytes);
+    const int filter_blocks = (input.inum + filter_warps - 1) / filter_warps;
     filter_cached_lammps_candidates_warp
         <<<filter_blocks,
-           kCacheFilterBlockSize,
-           filter_tile_ints * sizeof(int),
+           filter_warps * kWarpSize,
+           filter_shared_bytes,
            stream>>>(
         input.inum,
         static_cast<int>(view.atom_capacity),
@@ -1510,13 +1642,10 @@ void stage_lammps_device_neighbors_on_device(
     return;
   }
 
-  const bool do_overflow_check =
-      check_overflow || use_cache || input.type_map != nullptr;
-  if (do_overflow_check) {
-    check_cuda(
-        cudaMemsetAsync(view.neighbor_overflow, 0, 3 * sizeof(int), stream),
-        "zero device LAMMPS staging overflow");
-  }
+  const bool do_overflow_check = true;
+  check_cuda(
+      cudaMemsetAsync(view.neighbor_overflow, 0, 3 * sizeof(int), stream),
+      "zero device LAMMPS staging overflow");
 
   if (input.type_map != nullptr) {
     require_argument(
@@ -1532,6 +1661,12 @@ void stage_lammps_device_neighbors_on_device(
         view.neighbor_overflow);
     check_cuda(cudaGetLastError(), "stage device LAMMPS types");
   } else {
+    validate_lammps_device_types<<<atom_blocks, kBlockSize, 0, stream>>>(
+        input.nall,
+        input.types,
+        protocol.num_types,
+        view.neighbor_overflow);
+    check_cuda(cudaGetLastError(), "validate device LAMMPS types");
     workspace.override_types(const_cast<int*>(input.types));
   }
 
@@ -1619,20 +1754,19 @@ void stage_lammps_device_neighbors_on_device(
         view.neighbor_overflow);
     check_cuda(cudaGetLastError(), "build cached device LAMMPS candidates");
 
-    const int filter_blocks =
-        (input.inum + kCacheFilterWarpsPerBlock - 1) / kCacheFilterWarpsPerBlock;
-    const std::size_t filter_tile_ints =
-        kCacheFilterWarpsPerBlock *
-            static_cast<std::size_t>(protocol.neighbor_capacity_radial) +
-        (stage_angular
-             ? kCacheFilterWarpsPerBlock *
-                 static_cast<std::size_t>(protocol.neighbor_capacity_angular)
-             : 0) +
-        2 * kCacheFilterWarpsPerBlock;
+    int filter_warps = kCacheFilterWarpsPerBlock;
+    std::size_t filter_shared_bytes = 0;
+    configure_staging_shared_memory(
+        reinterpret_cast<const void*>(filter_cached_lammps_candidates_warp),
+        kCacheFilterWarpsPerBlock,
+        ints_per_warp,
+        filter_warps,
+        filter_shared_bytes);
+    const int filter_blocks = (input.inum + filter_warps - 1) / filter_warps;
     filter_cached_lammps_candidates_warp
         <<<filter_blocks,
-           kCacheFilterBlockSize,
-           filter_tile_ints * sizeof(int),
+           filter_warps * kWarpSize,
+           filter_shared_bytes,
            stream>>>(
         input.inum,
         static_cast<int>(view.atom_capacity),
@@ -1677,18 +1811,17 @@ void stage_lammps_device_neighbors_on_device(
     return;
   }
 
-  const int active_blocks =
-      (input.inum + kStagingWarpsPerBlock - 1) / kStagingWarpsPerBlock;
-  const std::size_t neighbor_tile_ints =
-      kStagingWarpsPerBlock *
-          static_cast<std::size_t>(protocol.neighbor_capacity_radial) +
-      (stage_angular
-           ? kStagingWarpsPerBlock *
-               static_cast<std::size_t>(protocol.neighbor_capacity_angular)
-           : 0) +
-      2 * kStagingWarpsPerBlock;
+  int staging_warps = kStagingWarpsPerBlock;
+  std::size_t staging_shared_bytes = 0;
+  configure_staging_shared_memory(
+      reinterpret_cast<const void*>(stage_lammps_device_neighbors_dual_slot_major),
+      kStagingWarpsPerBlock,
+      ints_per_warp,
+      staging_warps,
+      staging_shared_bytes);
+  const int active_blocks = (input.inum + staging_warps - 1) / staging_warps;
   stage_lammps_device_neighbors_dual_slot_major
-      <<<active_blocks, kBlockSize, neighbor_tile_ints * sizeof(int), stream>>>(
+      <<<active_blocks, staging_warps * kWarpSize, staging_shared_bytes, stream>>>(
       input.inum,
       static_cast<int>(view.atom_capacity),
       input.nlocal,

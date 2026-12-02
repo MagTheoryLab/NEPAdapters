@@ -1,4 +1,5 @@
 #include "device_workspace.hpp"
+#include "spin_md_projection.hpp"
 
 #include <stdexcept>
 
@@ -43,13 +44,24 @@ void add_spin_arrays(WorkspacePlan& plan, const ModelProtocol& protocol) {
   add_array(plan, "spins_soa3", ScalarType::float64, plan.atom_capacity * 3);
   add_array(plan, "mforce_soa3", ScalarType::float64, plan.atom_capacity * 3);
   const auto layout = make_spin_density_layout(protocol);
-  // Compiled c=3, l=2, s=2 forward passes (both SOC and NoSOC) also retain
-  // geometric moments for O(1) center-spin pullback in forces_fused3.
-  const int geometric_components = protocol.spin_compress == 3 &&
-    protocol.spin_l_max == 2 && protocol.spin_order == 2 ? 9 : 0;
+  using namespace spin_density;
+  if (protocol.spin_cutoff_radial < protocol.cutoff_radial) {
+    add_array(plan,"spin_nn",ScalarType::int32,plan.atom_capacity);
+    add_array(plan,"spin_nl",ScalarType::int32,plan.atom_capacity*protocol.neighbor_capacity_radial);
+  }
+  // Compiled 3-channel L=2 S=2 MD layouts retain 9 geometric moments for
+  // center-spin pullback; other L>=1 layouts store descriptor moments only.
+  const int geometric_components =
+      (layout.lmax == 2 && layout.order == 2 && layout.channels == 3) ? 9 : 0;
   add_array(plan, "spin_moments", ScalarType::float32,
     plan.atom_capacity * static_cast<std::size_t>(
       layout.channels * (layout.components + geometric_components)));
+  // Only L=0 uses spin_md_l0's optional radial edge cache.
+  if (layout.lmax == 0) {
+    add_array(plan, "spin_radial_cache", ScalarType::float32,
+      plan.atom_capacity * md_radial_slots(layout.lmax,layout.order,protocol.neighbor_capacity_radial)
+        * layout.channels * 2);
+  }
 }
 
 void add_slot_major_neighbor_arrays(
@@ -196,7 +208,6 @@ WorkspacePlan make_internal_neighbor_workspace_plan(
   plan.structure_capacity = structure_capacity;
 
   add_common_atom_arrays(plan);
-  add_spin_arrays(plan, protocol);
   if (include_spin_transfer) {
     if (protocol.spin_mode == 0) {
       throw std::runtime_error("spin-transfer output requires a spin model");
@@ -233,6 +244,7 @@ WorkspacePlan make_internal_neighbor_workspace_plan(
   add_array(plan, "structure_cell_offsets", ScalarType::int32, structure_capacity + 1);
   add_array(plan, "structure_cell_dims4", ScalarType::int32, structure_capacity * 4);
   add_execution_scratch(plan, protocol);
+  add_spin_arrays(plan, protocol);
 
   return plan;
 }
@@ -257,7 +269,6 @@ WorkspacePlan make_external_neighbor_workspace_plan(
   plan.structure_capacity = 0;
 
   add_common_atom_arrays(plan);
-  add_spin_arrays(plan, protocol);
   if (include_spin_transfer) {
     if (protocol.spin_mode == 0) {
       throw std::runtime_error("spin-transfer output requires a spin model");
@@ -281,6 +292,7 @@ WorkspacePlan make_external_neighbor_workspace_plan(
   if (include_per_atom_virial_sink) {
     add_per_atom_virial_sink_scratch(plan);
   }
+  add_spin_arrays(plan, protocol);
 
   return plan;
 }

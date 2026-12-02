@@ -79,9 +79,7 @@ VirialTarget select_zbl_virial_target(
   if (!accumulate_energy_virial) {
     return VirialTarget::none;
   }
-  return virial_targets_neighbor(target)
-      ? VirialTarget::neighbor_atom
-      : VirialTarget::center_atom;
+  return target;
 }
 
 void execute_force_pipeline(
@@ -99,11 +97,6 @@ void execute_force_pipeline(
   ForcePipelineTimings& measured =
       timings == nullptr ? ignored_timings : *timings;
   PhaseTimer timer(timings != nullptr, stream);
-
-  if (request.topology == ForceNeighborTopology::batched_multi_box && spin_model) {
-    throw std::invalid_argument(
-        "spin execution pipeline does not support batched neighbor topology");
-  }
 
   const DescriptorCoreTopology descriptor_topology =
       request.topology == ForceNeighborTopology::batched_multi_box
@@ -241,6 +234,13 @@ void execute_force_pipeline(
         false,
         timings == nullptr ? nullptr : &spin_timings,
         stream);
+    if (!protocol.spin_walls.empty()) {
+      accumulate_spin_wall_on_device(
+          atom_count, protocol.num_types, request.indexed_centers,
+          request.indexed_centers ? request.indexed_center_count : atom_count,
+          model.view().spin_walls, workspace.view(), request.store_potential,
+          stream);
+    }
     measured.spin_onsite_ms = spin_timings.onsite_ms;
     measured.spin_density_ms = spin_timings.density_ms;
     measured.spin_density_pull_ms = spin_timings.density_pull_ms;
