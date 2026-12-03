@@ -36,13 +36,45 @@ struct View {
   int harmonic_count;
 };
 struct Layout {
+  static constexpr int kMaxPrimsPerJ = 8;
+  struct NoSocGroup {
+    int g = 0, j = 0, sec_offset = 0;
+    int norm_column = -1, scalar_column = -1, size = 0;
+    int center_count = 0;
+    int neighbor_count = 0;
+    int center_prim_offset[kMaxPrimsPerJ]{};
+    int center_path[kMaxPrimsPerJ]{};
+    int center_weight_idx[kMaxPrimsPerJ]{};
+    int neighbor_prim_offset[kMaxPrimsPerJ]{};
+    int neighbor_path[kMaxPrimsPerJ]{};
+  };
+  struct SocCgEntry {
+    std::uint8_t ba = 0, m = 0;  // ba = b * (2*g + 1) + a
+    double value = 0.0;
+  };
+  struct SocBlock {
+    int g = 0, j = 0, o = 0;
+    int sec_offset = 0;
+    int cg_begin = 0, cg_end = 0;
+    int center_count = 0;
+    int neighbor_count = 0;
+    int center_prim_offset[kMaxPrimsPerJ]{};
+    int center_path[kMaxPrimsPerJ]{};
+    int neighbor_prim_offset[kMaxPrimsPerJ]{};
+    int neighbor_path[kMaxPrimsPerJ]{};
+  };
+
   std::vector<Primitive> primitives;
   std::vector<Sector> sectors;
   std::vector<Term> terms;
   std::vector<Center> centers;
-  int channels, order, lmax, spin_components = 0, components = 0;
+  std::vector<NoSocGroup> nosoc_groups;
+  std::vector<SocCgEntry> soc_cg_entries;
+  std::vector<SocCgEntry> soc_cg_entries_by_ba;
+  std::vector<SocBlock> soc_blocks;
+  int channels, order, lmax, soc = 1, spin_components = 0, components = 0;
   int path_count = 0, local_count = 0, dimension = 0;
-  Layout(int c, int l, int s, int soc = 1) : channels(c), order(s), lmax(l) {
+  Layout(int c, int l, int s, int soc_in = 1) : channels(c), order(s), lmax(l), soc(soc_in) {
     for (int d = 0; d <= s; ++d)
       for (int j = d % 2; j <= std::min(d, l); j += 2) {
         primitives.push_back({d, j, spin_components});
@@ -60,14 +92,32 @@ struct Layout {
           int scalar = -1;
           if (g == 0 && j == 0) { scalar = dimension; dimension += c; }
           const int offset = components;
+          const int norm_col = dimension;
           sectors.push_back({j, g%2 ? -1 : 1, j%2 ? -1 : 1,
-                             offset, dimension, scalar, width});
+                             offset, norm_col, scalar, width});
           dimension += c;
           components += width;
+          NoSocGroup group;
+          group.g = g;
+          group.j = j;
+          group.sec_offset = offset;
+          group.norm_column = norm_col;
+          group.scalar_column = scalar;
+          group.size = width;
           for (int p = 0; p < static_cast<int>(primitives.size()); ++p) {
             const auto& primitive = primitives[p];
             if (primitive.l != j) continue;
             for (int site = 0; site < (primitive.degree ? 2 : 1); ++site) {
+              if (site == 0) {
+                const int idx = group.center_count++;
+                group.center_prim_offset[idx] = primitive.offset;
+                group.center_path[idx] = path_count;
+                group.center_weight_idx[idx] = (g == 0 && p > 0) ? (p - 1) : -1;
+              } else {
+                const int idx = group.neighbor_count++;
+                group.neighbor_prim_offset[idx] = primitive.offset;
+                group.neighbor_path[idx] = path_count;
+              }
               for (int m = 0; m < 2*g+1; ++m)
                 for (int a = 0; a < 2*j+1; ++a)
                   terms.push_back({g*g+m, primitive.offset+a,
@@ -79,6 +129,7 @@ struct Layout {
               for (int a = 0; a < 2*j+1; ++a)
                 centers.push_back({primitive.offset+a, offset+a, p-1});
           }
+          nosoc_groups.push_back(group);
         }
       }
       return;
@@ -101,12 +152,65 @@ struct Layout {
       dimension += c;
       components += 2 * j + 1;
     }
+    const int l_span = l + 1;
+    std::vector<int> block_index(static_cast<std::size_t>(l_span) * l_span * l_span, -1);
     for (int g = 0; g <= l; ++g)
       for (const auto& p : primitives)
         for (int site = 0; site < (p.degree ? 2 : 1); ++site)
           for (int o = std::abs(g - p.l); o <= std::min(g + p.l, l); ++o) {
             const Key key(o, g % 2 ? -1 : 1, p.degree % 2 ? -1 : 1);
             const auto& sector = sectors[std::lower_bound(keys.begin(), keys.end(), key) - keys.begin()];
+            const std::size_t flat =
+                (static_cast<std::size_t>(g) * l_span + static_cast<std::size_t>(p.l)) * l_span +
+                static_cast<std::size_t>(o);
+            int bi = block_index[flat];
+            if (bi < 0) {
+              bi = static_cast<int>(soc_blocks.size());
+              block_index[flat] = bi;
+              SocBlock blk;
+              blk.g = g;
+              blk.j = p.l;
+              blk.o = o;
+              blk.sec_offset = sector.offset;
+              blk.cg_begin = static_cast<int>(soc_cg_entries.size());
+              const int dg_blk = 2 * g + 1;
+              for (const auto& cg : couplings) {
+                if (cg.l1 == g && cg.l2 == p.l && cg.lout == o) {
+                  soc_cg_entries.push_back({
+                      static_cast<std::uint8_t>(cg.b * dg_blk + cg.a),
+                      static_cast<std::uint8_t>(cg.m),
+                      static_cast<double>(static_cast<float>(cg.value))});
+                }
+              }
+              std::sort(
+                  soc_cg_entries.begin() + blk.cg_begin,
+                  soc_cg_entries.end(),
+                  [](const SocCgEntry& lhs, const SocCgEntry& rhs) {
+                    return lhs.m != rhs.m ? lhs.m < rhs.m : lhs.ba < rhs.ba;
+                  });
+              blk.cg_end = static_cast<int>(soc_cg_entries.size());
+              soc_cg_entries_by_ba.insert(
+                  soc_cg_entries_by_ba.end(),
+                  soc_cg_entries.begin() + blk.cg_begin,
+                  soc_cg_entries.end());
+              std::sort(
+                  soc_cg_entries_by_ba.begin() + blk.cg_begin,
+                  soc_cg_entries_by_ba.end(),
+                  [](const SocCgEntry& lhs, const SocCgEntry& rhs) {
+                    return lhs.ba != rhs.ba ? lhs.ba < rhs.ba : lhs.m < rhs.m;
+                  });
+              soc_blocks.push_back(blk);
+            }
+            auto& blk = soc_blocks[static_cast<std::size_t>(bi)];
+            if (site == 0) {
+              const int idx = blk.center_count++;
+              blk.center_prim_offset[idx] = p.offset;
+              blk.center_path[idx] = path_count;
+            } else {
+              const int idx = blk.neighbor_count++;
+              blk.neighbor_prim_offset[idx] = p.offset;
+              blk.neighbor_path[idx] = path_count;
+            }
             for (const auto& cg : couplings)
               if (cg.l1 == g && cg.l2 == p.l && cg.lout == o)
                 terms.push_back({g*g+cg.a, p.offset+cg.b, sector.offset+cg.m,

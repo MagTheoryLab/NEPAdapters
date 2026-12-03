@@ -146,6 +146,10 @@ void PairNEPAdaptersCommon::coeff(int narg, char** arg) {
       cutsq[i][j] = cutoff_ * cutoff_;
     }
   }
+  sanitized_neighbor_ncalls_ = -1;
+  sanitized_neighbor_lastcall_ = -1;
+  sanitized_neighbor_list_ = nullptr;
+  sanitized_neighbor_nlocal_ = -1;
 }
 
 void PairNEPAdaptersCommon::read_type_map(
@@ -238,6 +242,10 @@ void PairNEPAdaptersCommon::log_loaded_model(
 }
 
 void PairNEPAdaptersCommon::init_style() {
+  sanitized_neighbor_ncalls_ = -1;
+  sanitized_neighbor_lastcall_ = -1;
+  sanitized_neighbor_list_ = nullptr;
+  sanitized_neighbor_nlocal_ = -1;
   // LAMMPS applies its boundary conditions when building the ghost atoms and neighbor list.
   neighbor->add_request(this, NeighConst::REQ_FULL);
 }
@@ -306,46 +314,70 @@ void PairNEPAdaptersCommon::compute(int eflag, int vflag) {
     error->all(FLERR, message.c_str());
   }
 
-  for (int i = 0; i < nall; ++i) {
-    const int lammps_type = atom->type[i];
-    if (lammps_type < 1 || lammps_type > atom->ntypes ||
-        type_map_[lammps_type] < 0) {
-      const std::string message = label_ + ": invalid atom type mapping";
-      error->one(FLERR, message.c_str());
-    }
-  }
+  const auto neighbor_ncalls = static_cast<std::int64_t>(neighbor->ncalls);
+  const auto neighbor_lastcall = static_cast<std::int64_t>(neighbor->lastcall);
+  const bool rebuild_sanitized =
+      neighbor->ago == 0 ||
+      neighbor_ncalls != sanitized_neighbor_ncalls_ ||
+      neighbor_lastcall != sanitized_neighbor_lastcall_ ||
+      list != sanitized_neighbor_list_ ||
+      list->inum != sanitized_neighbor_inum_ ||
+      nlocal != sanitized_neighbor_nlocal_ ||
+      nall != sanitized_neighbor_nall_;
 
-  // Keep each atom's row capacity across timesteps. Clearing the outer vector
-  // would destroy every row and repeat thousands of small allocations even
-  // when LAMMPS reuses an unchanged neighbor-list shape.
-  sanitized_neighbors_.resize(static_cast<std::size_t>(nall));
-  sanitized_numneigh_.assign(static_cast<std::size_t>(nall), 0);
-  sanitized_firstneigh_.assign(static_cast<std::size_t>(nall), nullptr);
-
-  for (int ii = 0; ii < list->inum; ++ii) {
-    const int i = list->ilist[ii];
-    if (i < 0 || i >= nlocal) {
-      const std::string message =
-          label_ + ": expected neighbor ilist in [0,nlocal)";
-      error->one(FLERR, message.c_str());
-    }
-
-    std::vector<int>& neighbors = sanitized_neighbors_[static_cast<std::size_t>(i)];
-    neighbors.clear();
-    neighbors.reserve(static_cast<std::size_t>(list->numneigh[i]));
-    const int* jlist = list->firstneigh[i];
-    for (int jj = 0; jj < list->numneigh[i]; ++jj) {
-      const int j = jlist[jj] & NEIGHMASK;
-      if (j < 0 || j >= nall) {
-        const std::string message = label_ + ": invalid neighbor atom index";
+  if (rebuild_sanitized) {
+    for (int i = 0; i < nall; ++i) {
+      const int lammps_type = atom->type[i];
+      if (lammps_type < 1 || lammps_type > atom->ntypes ||
+          type_map_[lammps_type] < 0) {
+        const std::string message = label_ + ": invalid atom type mapping";
         error->one(FLERR, message.c_str());
       }
-      neighbors.push_back(j);
     }
-    sanitized_numneigh_[static_cast<std::size_t>(i)] =
-        static_cast<int>(neighbors.size());
-    sanitized_firstneigh_[static_cast<std::size_t>(i)] =
-        neighbors.empty() ? nullptr : neighbors.data();
+
+    sanitized_numneigh_.assign(static_cast<std::size_t>(nall), 0);
+    sanitized_firstneigh_.assign(static_cast<std::size_t>(nall), nullptr);
+    std::size_t total_neighbors = 0;
+    for (int ii = 0; ii < list->inum; ++ii) {
+      const int i = list->ilist[ii];
+      if (i < 0 || i >= nlocal) {
+        const std::string message =
+            label_ + ": expected neighbor ilist in [0,nlocal)";
+        error->one(FLERR, message.c_str());
+      }
+      total_neighbors += static_cast<std::size_t>(list->numneigh[i]);
+    }
+
+    if (sanitized_neighbors_flat_.size() < total_neighbors) {
+      sanitized_neighbors_flat_.resize(total_neighbors);
+    }
+    int* flat_data = sanitized_neighbors_flat_.data();
+    std::size_t offset = 0;
+    for (int ii = 0; ii < list->inum; ++ii) {
+      const int i = list->ilist[ii];
+      const int count = list->numneigh[i];
+      const int* jlist = list->firstneigh[i];
+      int* dst = flat_data + offset;
+      for (int jj = 0; jj < count; ++jj) {
+        const int j = jlist[jj] & NEIGHMASK;
+        if (j < 0 || j >= nall) {
+          const std::string message = label_ + ": invalid neighbor atom index";
+          error->one(FLERR, message.c_str());
+        }
+        dst[jj] = j;
+      }
+      sanitized_numneigh_[static_cast<std::size_t>(i)] = count;
+      sanitized_firstneigh_[static_cast<std::size_t>(i)] =
+          count > 0 ? dst : nullptr;
+      offset += static_cast<std::size_t>(count);
+    }
+
+    sanitized_neighbor_ncalls_ = neighbor_ncalls;
+    sanitized_neighbor_lastcall_ = neighbor_lastcall;
+    sanitized_neighbor_list_ = list;
+    sanitized_neighbor_inum_ = list->inum;
+    sanitized_neighbor_nlocal_ = nlocal;
+    sanitized_neighbor_nall_ = nall;
   }
 
   if (eflag_atom) {

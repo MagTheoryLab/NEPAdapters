@@ -15,10 +15,12 @@
 
 #pragma once
 #include <array>
+#include <memory>
 #include <string>
 #include <vector>
 #include "ewald_nep.h"
 #include "nep_adapters/detail/spin_wall.hpp"
+#include "spin_density_cpu.hpp"
 
 class NEP
 {
@@ -40,6 +42,9 @@ public:
     int spin_parameter_count = 0;
     double spin_cutoff_radial = 0.0;
     std::vector<double> spin_cutoff_by_type;
+    std::vector<double> spin_cutoff_pair;
+    std::vector<double> spin_cutoff_inv_pair;
+    std::vector<double> spin_cutoff_sq_pair;
     std::vector<int> spin_dof_type_active;
     int model_type = 0; // 0=potential, 1=dipole, 2=polarizability
     int version = 4;
@@ -103,6 +108,7 @@ public:
     const double* b1_pol;
     std::vector<double> c_radial_pair;
     std::vector<double> c_angular_pair;
+    std::vector<double> c_spin_radial_pair;
   };
 
   struct ZBL {
@@ -315,6 +321,7 @@ public:
   std::vector<double> lammps_total_virial_private;
   std::vector<double> lammps_virial_private;
   std::vector<int> lammps_angular_edge_offsets;
+  std::vector<int> lammps_angular_edge_counts;
   std::vector<int> lammps_angular_edge_neighbors;
   std::vector<double> lammps_angular_edge_x12;
   std::vector<double> lammps_angular_edge_y12;
@@ -323,6 +330,7 @@ public:
   std::vector<double> lammps_angular_edge_gn;
   std::vector<double> lammps_angular_edge_gnp;
   std::vector<int> lammps_radial_edge_offsets;
+  std::vector<int> lammps_radial_edge_counts;
   std::vector<int> lammps_radial_edge_neighbors;
   std::vector<double> lammps_radial_edge_x12;
   std::vector<double> lammps_radial_edge_y12;
@@ -333,6 +341,11 @@ public:
   std::vector<double> lammps_spin_spins_aos;
   std::vector<double> lammps_spin_spins_soa;
   std::vector<double> lammps_spin_descriptor;
+  std::shared_ptr<const nep_adapters::spin_density::Layout> spin_layout;
+  nep_adapters::cpu_spin::PrimitiveTable lammps_spin_primitives;
+  std::vector<std::vector<nep_adapters::cpu_spin::Edge>> lammps_spin_thread_edges;
+  std::vector<nep_adapters::cpu_spin::CenterScratch> lammps_spin_thread_scratch;
+  std::vector<nep_adapters::cpu_spin::Batch8Scratch> lammps_spin_thread_batch8;
   std::vector<int> lammps_touched_rows;
   std::vector<int> lammps_touched_marks;
   int lammps_touched_stamp = 0;
@@ -365,7 +378,8 @@ public:
     const int* g_NN,
     int** g_NL,
     const int* g_type,
-    const int* type_map);
+    const int* type_map,
+    const bool force_scan = false);
   void construct_table(const std::vector<char>& active_pairs);
 #endif
 
