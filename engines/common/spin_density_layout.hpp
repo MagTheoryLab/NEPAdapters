@@ -11,6 +11,19 @@ namespace nep_adapters::spin_density {
 struct Primitive { int degree, l, offset; };
 struct Sector { int l, parity, time, offset, norm_column, scalar_column, size; };
 struct Term { int geometry, spin, output, path, neighbor; float coefficient; };
+struct alignas(8) CompactTerm {
+  std::uint32_t packed;
+  float coefficient;
+  static inline CompactTerm pack(const Term& t) {
+    const std::uint32_t p =
+        (static_cast<std::uint32_t>(t.geometry) & 0x1fu) |
+        ((static_cast<std::uint32_t>(t.spin) & 0x3fu) << 5) |
+        ((static_cast<std::uint32_t>(t.neighbor) & 0x1u) << 11) |
+        ((static_cast<std::uint32_t>(t.output) & 0x3ffu) << 12) |
+        ((static_cast<std::uint32_t>(t.path) & 0x3ffu) << 22);
+    return {p, t.coefficient};
+  }
+};
 struct Center { int primitive, output, weight; };
 struct View {
   int channels, order, lmax, primitive_count, spin_components, components;

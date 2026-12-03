@@ -155,9 +155,77 @@ DeviceModel::DeviceModel(const HostModelParameters& host) {
                   static_cast<double>(angular[(pair*na+a)*basis+k])*host.spin_parameters[a*channels+c];
         wide_radial = append(coeffs.data(),coeffs.size());
       }
+      std::vector<int> coop_index;
+      std::vector<spin_density::CompactTerm> rev_terms;
+      std::vector<spin_density::CompactTerm> fwd_terms;
+      if (layout.lmax >= 1) {
+        if (layout.components >= 1024 || layout.path_count >= 1024 ||
+            layout.spin_components >= 64) {
+          throw std::runtime_error("density spin layout exceeds compact term bit width");
+        }
+        const int geometry = (layout.lmax + 1) * (layout.lmax + 1);
+        const int groups = geometry + layout.spin_components;
+        coop_index.resize(groups + 1 + layout.terms.size(), 0);
+        for (const auto& term : layout.terms) {
+          ++coop_index[(term.neighbor ? geometry + term.spin : term.geometry) + 1];
+        }
+        for (int g = 0; g < groups; ++g) {
+          coop_index[g + 1] += coop_index[g];
+        }
+        std::vector<int> cursor(coop_index.begin(), coop_index.begin() + groups);
+        rev_terms.resize(layout.terms.size());
+        for (int k = 0; k < static_cast<int>(layout.terms.size()); ++k) {
+          const auto& term = layout.terms[k];
+          const int group = term.neighbor ? geometry + term.spin : term.geometry;
+          const int dst = cursor[group]++;
+          coop_index[groups + 1 + dst] = k;
+          rev_terms[dst] = spin_density::CompactTerm::pack(term);
+        }
+        const int footer = groups + 1 + static_cast<int>(layout.terms.size());
+        const int harmonic_count = static_cast<int>(std::size(spin_density::harmonics));
+        coop_index.resize(footer + 26 + harmonic_count, 0);
+        for (const auto& harmonic : spin_density::harmonics) {
+          ++coop_index[footer + harmonic.component + 1];
+        }
+        for (int g = 0; g < 25; ++g) {
+          coop_index[footer + g + 1] += coop_index[footer + g];
+        }
+        cursor.assign(coop_index.begin() + footer, coop_index.begin() + footer + 25);
+        for (int k = 0; k < harmonic_count; ++k) {
+          coop_index[footer + 26 + cursor[spin_density::harmonics[k].component]++] = k;
+        }
+        const int fwd_footer = footer + 26 + harmonic_count;
+        coop_index.resize(
+            fwd_footer + layout.components + 1 + layout.terms.size(), 0);
+        for (const auto& term : layout.terms) {
+          ++coop_index[fwd_footer + term.output + 1];
+        }
+        for (int m = 0; m < layout.components; ++m) {
+          coop_index[fwd_footer + m + 1] += coop_index[fwd_footer + m];
+        }
+        cursor.assign(
+            coop_index.begin() + fwd_footer,
+            coop_index.begin() + fwd_footer + layout.components);
+        fwd_terms.resize(layout.terms.size());
+        for (int k = 0; k < static_cast<int>(layout.terms.size()); ++k) {
+          const auto& term = layout.terms[k];
+          const int dst = cursor[term.output]++;
+          coop_index[fwd_footer + layout.components + 1 + dst] = k;
+          fwd_terms[dst] = spin_density::CompactTerm::pack(term);
+        }
+      }
+      const auto ci = append(coop_index.data(), coop_index.size());
+      const auto rt = append(rev_terms.data(), rev_terms.size());
+      const auto ft = append(fwd_terms.data(), fwd_terms.size());
       check_cuda(cudaMalloc(&spin_layout_device_, bytes.size()), "allocate density layout");
       check_cuda(cudaMemcpy(spin_layout_device_, bytes.data(), bytes.size(), cudaMemcpyHostToDevice), "upload density layout");
       const auto* base = static_cast<const unsigned char*>(spin_layout_device_);
+      view_.spin_coop_index = coop_index.empty() ? nullptr :
+        reinterpret_cast<const int*>(base + ci);
+      view_.spin_rev_terms = rev_terms.empty() ? nullptr :
+        reinterpret_cast<const spin_density::CompactTerm*>(base + rt);
+      view_.spin_fwd_terms = fwd_terms.empty() ? nullptr :
+        reinterpret_cast<const spin_density::CompactTerm*>(base + ft);
       if (forward_projected)
         view_.spin_forward = {reinterpret_cast<const spin_density::ProjectionRow*>(base+forward_rows),
           reinterpret_cast<const spin_density::ProjectionTerm*>(base+forward_terms), nullptr};

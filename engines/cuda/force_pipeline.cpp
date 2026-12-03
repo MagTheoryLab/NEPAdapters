@@ -23,11 +23,12 @@ bool has_angular_terms(const ModelProtocol& protocol) {
 
 class PhaseTimer {
  public:
-  explicit PhaseTimer(bool enabled) : enabled_(enabled) {
+  explicit PhaseTimer(bool enabled, cudaStream_t stream)
+      : enabled_(enabled), stream_(stream) {
     if (enabled_) {
       cudaEventCreate(&mark_);
       cudaEventCreate(&now_);
-      cudaEventRecord(mark_);
+      cudaEventRecord(mark_, stream_);
     }
   }
 
@@ -44,14 +45,15 @@ class PhaseTimer {
     if (!enabled_) {
       return;
     }
-    cudaEventRecord(now_);
+    cudaEventRecord(now_, stream_);
     cudaEventSynchronize(now_);
     cudaEventElapsedTime(&target_ms, mark_, now_);
-    cudaEventRecord(mark_);
+    cudaEventRecord(mark_, stream_);
   }
 
  private:
   bool enabled_ = false;
+  cudaStream_t stream_ = nullptr;
   cudaEvent_t mark_ = nullptr;
   cudaEvent_t now_ = nullptr;
 };
@@ -77,9 +79,7 @@ VirialTarget select_zbl_virial_target(
   if (!accumulate_energy_virial) {
     return VirialTarget::none;
   }
-  return virial_targets_neighbor(target)
-      ? VirialTarget::neighbor_atom
-      : VirialTarget::center_atom;
+  return target;
 }
 
 void execute_force_pipeline(
@@ -89,25 +89,32 @@ void execute_force_pipeline(
     const SimulationBox& box,
     const DeviceModel& model,
     DeviceWorkspace& workspace,
-    ForcePipelineTimings* timings) {
+    ForcePipelineTimings* timings,
+    cudaStream_t stream) {
   const bool spin_model = protocol.spin_mode != 0;
   const bool has_angular = has_angular_terms(protocol);
   ForcePipelineTimings ignored_timings;
   ForcePipelineTimings& measured =
       timings == nullptr ? ignored_timings : *timings;
-  PhaseTimer timer(timings != nullptr);
+  PhaseTimer timer(timings != nullptr, stream);
 
   const DescriptorCoreTopology descriptor_topology =
       request.topology == ForceNeighborTopology::batched_multi_box
           ? DescriptorCoreTopology::batched_multi_box
           : DescriptorCoreTopology::single_box;
   build_descriptor_core_from_positions_on_device(
-      protocol, atom_count, box, model, workspace, descriptor_topology);
+      protocol, atom_count, box, model, workspace, descriptor_topology, stream);
   if (spin_model) {
     build_spin_descriptors_on_device(
-        protocol, atom_count, box, model, workspace);
+        protocol, atom_count, box, model, workspace, stream);
   }
-  evaluate_ann_energy_on_device(protocol, atom_count, model, workspace);
+  evaluate_ann_energy_on_device(
+      protocol,
+      atom_count,
+      model,
+      workspace,
+      stream,
+      request.rebuild_type_schedule);
   timer.split(measured.descriptor_ann_ms);
 
   const VirialTarget virial_target = select_virial_target(request);
@@ -131,7 +138,7 @@ void execute_force_pipeline(
         protocol, atom_count, box, model, workspace);
   } else {
     if (use_per_atom_sink) {
-      prepare_lammps_per_atom_virial_sink(atom_count, workspace);
+      prepare_lammps_per_atom_virial_sink(atom_count, workspace, stream);
     }
     switch (request.topology) {
       case ForceNeighborTopology::batched_multi_box:
@@ -163,7 +170,9 @@ void execute_force_pipeline(
             workspace,
             virial_target,
             request.store_potential,
-            false);
+            false,
+            false,
+            stream);
         break;
       }
     }
@@ -184,7 +193,8 @@ void execute_force_pipeline(
           atom_count,
           model,
           workspace,
-          virial_target);
+          virial_target,
+          stream);
     }
   }
   timer.split(measured.angular_force_ms);
@@ -205,7 +215,8 @@ void execute_force_pipeline(
           model,
           workspace,
           zbl_outputs,
-          select_zbl_virial_target(virial_target, zbl_outputs));
+          select_zbl_virial_target(virial_target, zbl_outputs),
+          stream);
     }
   }
   timer.split(measured.zbl_force_ms);
@@ -221,12 +232,14 @@ void execute_force_pipeline(
         virial_target,
         request.spin_transfer_per_atom,
         false,
-        timings == nullptr ? nullptr : &spin_timings);
+        timings == nullptr ? nullptr : &spin_timings,
+        stream);
     if (!protocol.spin_walls.empty()) {
       accumulate_spin_wall_on_device(
           atom_count, protocol.num_types, request.indexed_centers,
           request.indexed_centers ? request.indexed_center_count : atom_count,
-          model.view().spin_walls, workspace.view(), request.store_potential);
+          model.view().spin_walls, workspace.view(), request.store_potential,
+          stream);
     }
     measured.spin_onsite_ms = spin_timings.onsite_ms;
     measured.spin_density_ms = spin_timings.density_ms;
@@ -245,10 +258,11 @@ void run_force_pipeline(
     const SimulationBox& box,
     const DeviceModel& model,
     DeviceWorkspace& workspace,
-    ForcePipelineTimings* timings) {
+    ForcePipelineTimings* timings,
+    cudaStream_t stream) {
   require_supported_model(protocol);
   execute_force_pipeline(
-      protocol, request, atom_count, box, model, workspace, timings);
+      protocol, request, atom_count, box, model, workspace, timings, stream);
 }
 
 }  // namespace nep_adapters::cuda_backend

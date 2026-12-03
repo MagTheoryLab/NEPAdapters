@@ -11,6 +11,7 @@
 #include "neigh_request.h"
 #include "neighbor.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -59,6 +60,77 @@ struct PackLammpsPerAtomVirial {
     if (write_cvatom) {
       for (int component = 0; component < 9; ++component) {
         cvatom(atom_index, component) = raw9(offset + component);
+      }
+    }
+  }
+};
+
+template <class TagView, class MapView, class ForceView, class RawView>
+struct FoldSingleRankGhostsArray {
+  TagView tag;
+  MapView map_array;
+  ForceView f;
+  ForceView fm;
+  RawView raw9;
+  int nlocal;
+  int fold_mforce;
+  int fold_virial;
+
+  KOKKOS_INLINE_FUNCTION
+  void operator()(const int ghost) const {
+    const int owned = map_array(tag(ghost));
+    if (owned < 0 || owned >= nlocal) {
+      return;
+    }
+    Kokkos::atomic_add(&f(owned, 0), f(ghost, 0));
+    Kokkos::atomic_add(&f(owned, 1), f(ghost, 1));
+    Kokkos::atomic_add(&f(owned, 2), f(ghost, 2));
+    if (fold_mforce) {
+      Kokkos::atomic_add(&fm(owned, 0), fm(ghost, 0));
+      Kokkos::atomic_add(&fm(owned, 1), fm(ghost, 1));
+      Kokkos::atomic_add(&fm(owned, 2), fm(ghost, 2));
+    }
+    if (fold_virial) {
+      const std::size_t ghost_off = 9 * static_cast<std::size_t>(ghost);
+      const std::size_t owned_off = 9 * static_cast<std::size_t>(owned);
+      for (int component = 0; component < 9; ++component) {
+        Kokkos::atomic_add(&raw9(owned_off + component), raw9(ghost_off + component));
+      }
+    }
+  }
+};
+
+template <class TagView, class HashMapType, class ForceView, class RawView>
+struct FoldSingleRankGhostsHash {
+  TagView tag;
+  HashMapType k_map_hash;
+  ForceView f;
+  ForceView fm;
+  RawView raw9;
+  int nlocal;
+  int fold_mforce;
+  int fold_virial;
+
+  KOKKOS_INLINE_FUNCTION
+  void operator()(const int ghost) const {
+    const int owned =
+        AtomKokkos::map_find_hash_kokkos<LMPDeviceType>(tag(ghost), k_map_hash);
+    if (owned < 0 || owned >= nlocal) {
+      return;
+    }
+    Kokkos::atomic_add(&f(owned, 0), f(ghost, 0));
+    Kokkos::atomic_add(&f(owned, 1), f(ghost, 1));
+    Kokkos::atomic_add(&f(owned, 2), f(ghost, 2));
+    if (fold_mforce) {
+      Kokkos::atomic_add(&fm(owned, 0), fm(ghost, 0));
+      Kokkos::atomic_add(&fm(owned, 1), fm(ghost, 1));
+      Kokkos::atomic_add(&fm(owned, 2), fm(ghost, 2));
+    }
+    if (fold_virial) {
+      const std::size_t ghost_off = 9 * static_cast<std::size_t>(ghost);
+      const std::size_t owned_off = 9 * static_cast<std::size_t>(owned);
+      for (int component = 0; component < 9; ++component) {
+        Kokkos::atomic_add(&raw9(owned_off + component), raw9(ghost_off + component));
       }
     }
   }
@@ -322,12 +394,24 @@ void PairNEPAdaptersCUDA::coeff(int narg, char** arg) {
   comm_reverse_off = spin_model_ ? 6 : 3;
   d_type_map_ = Kokkos::View<int*, LMPDeviceType>();
   d_type_map_length_ = 0;
+  ++neighbor_generation_;
+  if (neighbor_generation_ == 0) {
+    neighbor_generation_ = 1;
+  }
+  last_neighbor_ncalls_ = -1;
+  last_neighbor_lastcall_ = -1;
 #endif
 }
 
 void PairNEPAdaptersCUDA::init_style() {
   PairNEPAdaptersCommon::init_style();
 #ifdef LMP_KOKKOS
+  ++neighbor_generation_;
+  if (neighbor_generation_ == 0) {
+    neighbor_generation_ = 1;
+  }
+  last_neighbor_ncalls_ = -1;
+  last_neighbor_lastcall_ = -1;
   if (lmp->kokkos != nullptr) {
     if (execution_space != Device) {
       return;
@@ -379,9 +463,26 @@ void PairNEPAdaptersCUDA::compute(int eflag_in, int vflag_in) {
         "the LAMMPS Kokkos path needs a separate ghost/charge data flow";
     error->all(FLERR, message.c_str());
   }
+  if (spin_model_ && !atom->sp_flag) {
+    const std::string message =
+        label_ + ": spin model requires LAMMPS atom_style spin";
+    error->all(FLERR, message.c_str());
+  }
 
   ev_init(eflag_in, vflag_in, 0);
-  const bool want_global_tally = eflag_in || vflag_in;
+  const bool want_global_tally = eflag_global || vflag_global;
+
+  const auto neighbor_ncalls = static_cast<std::int64_t>(neighbor->ncalls);
+  const auto neighbor_lastcall = static_cast<std::int64_t>(neighbor->lastcall);
+  if (neighbor->ago == 0 || neighbor_ncalls != last_neighbor_ncalls_ ||
+      neighbor_lastcall != last_neighbor_lastcall_) {
+    ++neighbor_generation_;
+    if (neighbor_generation_ == 0) {
+      neighbor_generation_ = 1;
+    }
+    last_neighbor_ncalls_ = neighbor_ncalls;
+    last_neighbor_lastcall_ = neighbor_lastcall;
+  }
 
   const int nlocal = atom->nlocal;
   const int nall = atom->nlocal + atom->nghost;
@@ -403,6 +504,16 @@ void PairNEPAdaptersCUDA::compute(int eflag_in, int vflag_in) {
             if (clear_mforce) fm(i, component) = 0.0;
           }
         });
+    if (eflag_atom && nall > 0) {
+      const int clear_end =
+          std::min(nall, static_cast<int>(d_eatom_.extent(0)));
+      if (clear_end > 0) {
+        Kokkos::deep_copy(
+            LMPDeviceType(),
+            Kokkos::subview(d_eatom_, Kokkos::pair<int, int>(0, clear_end)),
+            0.0);
+      }
+    }
     if (vflag_atom || cvflag_atom) Kokkos::deep_copy(d_lammps_raw9_, 0.0);
     atom_kk->modified(execution_space, datamask_modify);
     reverse_kokkos_contributions();
@@ -422,6 +533,17 @@ void PairNEPAdaptersCUDA::compute(int eflag_in, int vflag_in) {
   ensure_kokkos_buffers();
   ensure_kokkos_type_map();
   ensure_kokkos_tally_buffers();
+  if (eflag_atom && nall > nlocal) {
+    const int clear_end =
+        std::min(nall, static_cast<int>(d_eatom_.extent(0)));
+    if (clear_end > nlocal) {
+      Kokkos::deep_copy(
+          LMPDeviceType(),
+          Kokkos::subview(
+              d_eatom_, Kokkos::pair<int, int>(nlocal, clear_end)),
+          0.0);
+    }
+  }
 
   atom_kk->sync(execution_space, datamask_read);
   auto x = atom_kk->k_x.template view<LMPDeviceType>();
@@ -484,9 +606,18 @@ void PairNEPAdaptersCUDA::compute(int eflag_in, int vflag_in) {
   input.spin_atom_stride = spin_stride[0];
   input.spin_component_stride = spin_stride[1];
 
+  NepaLammpsDeviceNeighborOptions options{};
+  options.struct_size = sizeof(NepaLammpsDeviceNeighborOptions);
+#ifdef KOKKOS_ENABLE_CUDA
+  if constexpr (std::is_same<LMPDeviceType, Kokkos::Cuda>::value) {
+    options.stream = static_cast<void*>(LMPDeviceType().cuda_stream());
+  }
+#endif
+  options.neighbor_build_id = neighbor_generation_;
+
   NepaLammpsDeviceNeighborResult result{};
-  result.total_potential = want_global_tally ? d_total_potential_.data() : nullptr;
-  result.total_virial6 = want_global_tally ? d_total_virial6_.data() : nullptr;
+  result.total_potential = want_global_tally ? d_totals7_.data() : nullptr;
+  result.total_virial6 = want_global_tally ? d_totals7_.data() + 1 : nullptr;
   result.potential_per_atom = eflag_atom ? d_eatom_.data() : nullptr;
   result.forces = f.data();
   result.force_atom_stride = f_stride[0];
@@ -529,7 +660,8 @@ void PairNEPAdaptersCUDA::compute(int eflag_in, int vflag_in) {
   double reverse_ms = 0.0;
   double tally_ms = 0.0;
   const NepaStatus status =
-      nepa_find_force_lammps_device_neighbors(model_, &input, &result);
+      nepa_find_force_lammps_device_neighbors_ex(
+          model_, &input, &options, &result);
   profiler.split(engine_ms);
   if (status != NEPA_STATUS_OK) {
     std::string message = nepa_status_message(status);
@@ -552,16 +684,16 @@ void PairNEPAdaptersCUDA::compute(int eflag_in, int vflag_in) {
   pack_kokkos_per_atom_tallies();
   profiler.split(pack_ms);
 
-  if (eflag_in) {
-    const auto total_potential =
-        Kokkos::create_mirror_view_and_copy(LMPHostType(), d_total_potential_);
-    eng_vdwl += total_potential(0);
-  }
-  if (vflag_in) {
-    const auto total_virial =
-        Kokkos::create_mirror_view_and_copy(LMPHostType(), d_total_virial6_);
-    for (int component = 0; component < 6; ++component) {
-      virial[component] += total_virial(component);
+  if (want_global_tally) {
+    Kokkos::deep_copy(LMPDeviceType(), h_totals7_, d_totals7_);
+    LMPDeviceType().fence();
+    if (eflag_global) {
+      eng_vdwl += h_totals7_(0);
+    }
+    if (vflag_global) {
+      for (int component = 0; component < 6; ++component) {
+        virial[component] += h_totals7_(1 + component);
+      }
     }
   }
   profiler.split(tally_ms);
@@ -571,15 +703,84 @@ void PairNEPAdaptersCUDA::compute(int eflag_in, int vflag_in) {
 
 #ifdef LMP_KOKKOS
 void PairNEPAdaptersCUDA::reverse_kokkos_contributions() {
+  // When Newton is on, LAMMPS itself performs comm->reverse_comm() after
+  // pair->compute() (including spin fm via AtomVecSpinKokkos), so doing a
+  // second reverse_comm here would double-count ghost contributions.
+  if (force->newton) {
+    reverse_per_atom_virial_ = false;
+    return;
+  }
   // Every rank must participate, including ranks with no owned or ghost atoms.
   // Newton-off per-atom virial travels with the force/mforce contribution.
-  reverse_per_atom_virial_ =
-      !force->newton && (vflag_atom || cvflag_atom);
+  reverse_per_atom_virial_ = vflag_atom || cvflag_atom;
   auto* atom_kk = lmp->atomKK;
   const bool reverse_force_comm_on_device =
       lmp->kokkos != nullptr && lmp->kokkos->reverse_comm_classic == 0 &&
       lmp->kokkos->reverse_comm_on_host == 0 &&
       lmp->kokkos->reverse_pair_comm_classic == 0;
+  if (comm->nprocs == 1 && !force->newton && reverse_force_comm_on_device) {
+    const int nlocal = atom->nlocal;
+    const int nghost = atom->nghost;
+    if (nghost <= 0) {
+      atom_kk->modified(execution_space, datamask_modify);
+      reverse_per_atom_virial_ = false;
+      return;
+    }
+    if (atom->tag_enable &&
+        (atom->map_style == Atom::MAP_ARRAY ||
+         atom->map_style == Atom::MAP_HASH)) {
+      atom_kk->sync(execution_space, TAG_MASK);
+      auto d_tag = atom_kk->k_tag.template view<LMPDeviceType>();
+      auto f = atom_kk->k_f.template view<LMPDeviceType>();
+      auto fm = atom_kk->k_fm.template view<LMPDeviceType>();
+      const auto raw9 = d_lammps_raw9_;
+      const int fold_mforce = spin_model_ ? 1 : 0;
+      const int fold_virial = reverse_per_atom_virial_ ? 1 : 0;
+      const int nall = nlocal + nghost;
+      if (atom->map_style == Atom::MAP_ARRAY) {
+        atom_kk->k_map_array.template sync<LMPDeviceType>();
+        auto d_map_array = atom_kk->k_map_array.template view<LMPDeviceType>();
+        Kokkos::parallel_for(
+            "nepa:fold_single_rank_ghosts_array",
+            Kokkos::RangePolicy<LMPDeviceType>(nlocal, nall),
+            FoldSingleRankGhostsArray<
+                decltype(d_tag),
+                decltype(d_map_array),
+                decltype(f),
+                decltype(raw9)>{
+                d_tag,
+                d_map_array,
+                f,
+                fm,
+                raw9,
+                nlocal,
+                fold_mforce,
+                fold_virial});
+      } else {
+        atom_kk->k_map_hash.template sync<LMPDeviceType>();
+        auto k_map_hash = atom_kk->k_map_hash;
+        Kokkos::parallel_for(
+            "nepa:fold_single_rank_ghosts_hash",
+            Kokkos::RangePolicy<LMPDeviceType>(nlocal, nall),
+            FoldSingleRankGhostsHash<
+                decltype(d_tag),
+                decltype(k_map_hash),
+                decltype(f),
+                decltype(raw9)>{
+                d_tag,
+                k_map_hash,
+                f,
+                fm,
+                raw9,
+                nlocal,
+                fold_mforce,
+                fold_virial});
+      }
+      atom_kk->modified(execution_space, datamask_modify);
+      reverse_per_atom_virial_ = false;
+      return;
+    }
+  }
   if (reverse_force_comm_on_device) {
     const int reverse_width =
         comm_reverse_off + (reverse_per_atom_virial_ ? 9 : 0);
@@ -674,13 +875,9 @@ void PairNEPAdaptersCUDA::unpack_reverse_comm_kokkos(
 }
 
 void PairNEPAdaptersCUDA::ensure_kokkos_buffers() {
-  if (d_total_potential_.extent(0) < 1) {
-    d_total_potential_ =
-        Kokkos::View<double*, LMPDeviceType>("nepa:total_potential", 1);
-  }
-  if (d_total_virial6_.extent(0) < 6) {
-    d_total_virial6_ =
-        Kokkos::View<double*, LMPDeviceType>("nepa:total_virial6", 6);
+  if (d_totals7_.extent(0) < 7) {
+    d_totals7_ = Kokkos::View<double*, LMPDeviceType>("nepa:totals7", 7);
+    h_totals7_ = Kokkos::create_mirror_view(d_totals7_);
   }
 }
 
@@ -702,19 +899,34 @@ void PairNEPAdaptersCUDA::ensure_kokkos_type_map() {
 
 void PairNEPAdaptersCUDA::ensure_kokkos_tally_buffers() {
   if (eflag_atom) {
-    memoryKK->destroy_kokkos(k_eatom_, eatom);
-    memoryKK->create_kokkos(k_eatom_, eatom, maxeatom, "nepa:eatom");
-    d_eatom_ = k_eatom_.template view<LMPDeviceType>();
+    const int required = std::max(maxeatom, atom->nmax);
+    if (eatom == nullptr ||
+        k_eatom_.extent(0) < static_cast<std::size_t>(required)) {
+      maxeatom = required;
+      memoryKK->destroy_kokkos(k_eatom_, eatom);
+      memoryKK->create_kokkos(k_eatom_, eatom, maxeatom, "nepa:eatom");
+      d_eatom_ = k_eatom_.template view<LMPDeviceType>();
+    }
   }
   if (vflag_atom) {
-    memoryKK->destroy_kokkos(k_vatom_, vatom);
-    memoryKK->create_kokkos(k_vatom_, vatom, maxvatom, "nepa:vatom");
-    d_vatom_ = k_vatom_.template view<LMPDeviceType>();
+    const int required = std::max(maxvatom, atom->nmax);
+    if (vatom == nullptr ||
+        k_vatom_.extent(0) < static_cast<std::size_t>(required)) {
+      maxvatom = required;
+      memoryKK->destroy_kokkos(k_vatom_, vatom);
+      memoryKK->create_kokkos(k_vatom_, vatom, maxvatom, "nepa:vatom");
+      d_vatom_ = k_vatom_.template view<LMPDeviceType>();
+    }
   }
   if (cvflag_atom) {
-    memoryKK->destroy_kokkos(k_cvatom_, cvatom);
-    memoryKK->create_kokkos(k_cvatom_, cvatom, maxcvatom, "nepa:cvatom");
-    d_cvatom_ = k_cvatom_.template view<LMPDeviceType>();
+    const int required = std::max(maxcvatom, atom->nmax);
+    if (cvatom == nullptr ||
+        k_cvatom_.extent(0) < static_cast<std::size_t>(required)) {
+      maxcvatom = required;
+      memoryKK->destroy_kokkos(k_cvatom_, cvatom);
+      memoryKK->create_kokkos(k_cvatom_, cvatom, maxcvatom, "nepa:cvatom");
+      d_cvatom_ = k_cvatom_.template view<LMPDeviceType>();
+    }
   }
   if ((vflag_atom || cvflag_atom) &&
       d_lammps_raw9_.extent(0) < 9 * static_cast<std::size_t>(atom->nmax)) {

@@ -206,6 +206,17 @@ typedef struct NepaLammpsDeviceNeighborInput {
   int spin_component_stride;
 } NepaLammpsDeviceNeighborInput;
 
+typedef struct NepaLammpsDeviceNeighborOptions {
+  /* Must be set to sizeof(NepaLammpsDeviceNeighborOptions). */
+  size_t struct_size;
+  /* Optional backend stream handle (e.g. cudaStream_t cast to void*).
+     Null uses the backend default stream. */
+  void* stream;
+  /* Optional caller-maintained monotonically increasing neighbor-list
+     generation id. Zero disables cross-step neighbor caching. */
+  uint64_t neighbor_build_id;
+} NepaLammpsDeviceNeighborOptions;
+
 typedef struct NepaLammpsDeviceNeighborResult {
   /* Optional device totals. Provide both pointers to request global energy and
      virial; leave both null for force-only MD steps. */
@@ -291,6 +302,11 @@ NEP_ADAPTERS_API NepaStatus nepa_find_force_lammps_neighbors(
 NEP_ADAPTERS_API NepaStatus nepa_find_force_lammps_device_neighbors(
     NepaModel* model,
     const NepaLammpsDeviceNeighborInput* input,
+    NepaLammpsDeviceNeighborResult* result);
+NEP_ADAPTERS_API NepaStatus nepa_find_force_lammps_device_neighbors_ex(
+    NepaModel* model,
+    const NepaLammpsDeviceNeighborInput* input,
+    const NepaLammpsDeviceNeighborOptions* options,
     NepaLammpsDeviceNeighborResult* result);
 NEP_ADAPTERS_API NepaStatus nepa_cancel_model(NepaModel* model);
 NEP_ADAPTERS_API NepaStatus nepa_reset_cancel(NepaModel* model);
