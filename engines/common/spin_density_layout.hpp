@@ -2,6 +2,7 @@
 #pragma once
 #include "spin_density_tables.hpp"
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <tuple>
 #include <vector>
