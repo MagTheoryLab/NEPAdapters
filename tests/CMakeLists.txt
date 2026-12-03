@@ -204,6 +204,22 @@ if(TARGET NEPAdapters::cpu AND
     PRIVATE
       NEPAdapters::cpu
   )
+  if(NEP_ADAPTERS_CPU_ENABLE_OPENMP)
+    if(DEFINED NEP_ADAPTERS_CPU_OPENMP_ROOT AND NOT DEFINED OpenMP_ROOT)
+      set(OpenMP_ROOT "${NEP_ADAPTERS_CPU_OPENMP_ROOT}")
+    endif()
+    find_package(OpenMP REQUIRED COMPONENTS CXX)
+    target_link_libraries(
+      nep_adapters_cpu_lammps_neighbors_test
+      PRIVATE
+        OpenMP::OpenMP_CXX
+    )
+    target_compile_definitions(
+      nep_adapters_cpu_lammps_neighbors_test
+      PRIVATE
+        NEP_ADAPTERS_TEST_EXPECT_OPENMP=1
+    )
+  endif()
   target_compile_definitions(
     nep_adapters_cpu_lammps_neighbors_test
     PRIVATE

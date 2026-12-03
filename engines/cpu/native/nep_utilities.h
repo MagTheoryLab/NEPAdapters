@@ -24,11 +24,19 @@ heat transport, Phys. Rev. B. 104, 104309 (2021).
 
 #include <cmath>
 #include <cstddef>
+#include <cstring>
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 
-#if defined(__clang__) || defined(__GNUC__)
+#ifndef NEP_RESTRICT
+#if defined(_MSC_VER)
+#define NEP_RESTRICT __restrict
+#elif defined(__clang__) || defined(__GNUC__)
 #define NEP_RESTRICT __restrict__
 #else
 #define NEP_RESTRICT
+#endif
 #endif
 
 namespace
@@ -210,24 +218,201 @@ void apply_ann_one_layer(
     return;
   }
 
-  for (int n = 0; n < num_neurons1; ++n) {
-    const double* w0_n = w0 + n * dim;
+  const double* NEP_RESTRICT q_ptr = q;
+  double* NEP_RESTRICT ed_ptr = energy_derivative;
+  int n = 0;
+  for (; n + 3 < num_neurons1; n += 4) {
+    const double* NEP_RESTRICT w0_0 = w0 + static_cast<std::size_t>(n + 0) * dim;
+    const double* NEP_RESTRICT w0_1 = w0 + static_cast<std::size_t>(n + 1) * dim;
+    const double* NEP_RESTRICT w0_2 = w0 + static_cast<std::size_t>(n + 2) * dim;
+    const double* NEP_RESTRICT w0_3 = w0 + static_cast<std::size_t>(n + 3) * dim;
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    for (int d = 0; d < dim; ++d) {
+      const double qd = q_ptr[d];
+      s0 += w0_0[d] * qd;
+      s1 += w0_1[d] * qd;
+      s2 += w0_2[d] * qd;
+      s3 += w0_3[d] * qd;
+    }
+    const double x0 = tanh(s0 - b0[n + 0]);
+    const double x1 = tanh(s1 - b0[n + 1]);
+    const double x2 = tanh(s2 - b0[n + 2]);
+    const double x3 = tanh(s3 - b0[n + 3]);
+    const double c0 = w1[n + 0] * (1.0 - x0 * x0);
+    const double c1 = w1[n + 1] * (1.0 - x1 * x1);
+    const double c2 = w1[n + 2] * (1.0 - x2 * x2);
+    const double c3 = w1[n + 3] * (1.0 - x3 * x3);
+    const double wx0 = w1[n + 0] * x0;
+    const double wx1 = w1[n + 1] * x1;
+    const double wx2 = w1[n + 2] * x2;
+    const double wx3 = w1[n + 3] * x3;
+    latent_space[n + 0] = wx0;
+    latent_space[n + 1] = wx1;
+    latent_space[n + 2] = wx2;
+    latent_space[n + 3] = wx3;
+    energy += wx0 + wx1 + wx2 + wx3;
+    for (int d = 0; d < dim; ++d) {
+      ed_ptr[d] += c0 * w0_0[d] + c1 * w0_1[d] + c2 * w0_2[d] + c3 * w0_3[d];
+    }
+  }
+  for (; n < num_neurons1; ++n) {
+    const double* NEP_RESTRICT w0_n = w0 + static_cast<std::size_t>(n) * dim;
     double w0_times_q = 0.0;
     for (int d = 0; d < dim; ++d) {
-      w0_times_q += w0_n[d] * q[d];
+      w0_times_q += w0_n[d] * q_ptr[d];
     }
-    double x1 = tanh(w0_times_q - b0[n]);
-    double tan_der = 1.0 - x1 * x1;
-    double w1_tan_der = w1[n] * tan_der;
-    double w1_x1 = w1[n] * x1;
+    const double x1 = tanh(w0_times_q - b0[n]);
+    const double tan_der = 1.0 - x1 * x1;
+    const double w1_tan_der = w1[n] * tan_der;
+    const double w1_x1 = w1[n] * x1;
 
-    latent_space[n] = w1_x1; // also try x1
+    latent_space[n] = w1_x1;
     energy += w1_x1;
     for (int d = 0; d < dim; ++d) {
-      energy_derivative[d] += w1_tan_der * w0_n[d];
+      ed_ptr[d] += w1_tan_der * w0_n[d];
     }
   }
   energy -= b1[0];
+}
+
+// 8-atom vertical SIMD one-layer ANN (same atom type across all B <= 8 lanes).
+// q_soa and fp_soa have layout [dim][8] (8 contiguous doubles per descriptor index).
+// Loads w0[n, d] once per 8 atoms and keeps q_soa[d]/fp_soa[d] live across 4 neurons.
+inline void apply_ann_one_layer_batch8(
+  const int count,
+  const int dim,
+  const int num_neurons1,
+  const double* NEP_RESTRICT w0,
+  const double* NEP_RESTRICT b0,
+  const double* NEP_RESTRICT w1,
+  const double* NEP_RESTRICT b1,
+  const double* NEP_RESTRICT q_soa,
+  double* NEP_RESTRICT energies,
+  double* NEP_RESTRICT fp_soa)
+{
+  const double neg_b1 = -b1[0];
+  for (int b = 0; b < 8; ++b) {
+    energies[b] = neg_b1;
+  }
+  std::memset(fp_soa, 0, static_cast<std::size_t>(dim) * 8 * sizeof(double));
+
+#if defined(__AVX512F__)
+  __m512d v_energy = _mm512_set1_pd(neg_b1);
+  int n = 0;
+  for (; n + 3 < num_neurons1; n += 4) {
+    const double* NEP_RESTRICT w0_0 = w0 + static_cast<std::size_t>(n + 0) * dim;
+    const double* NEP_RESTRICT w0_1 = w0 + static_cast<std::size_t>(n + 1) * dim;
+    const double* NEP_RESTRICT w0_2 = w0 + static_cast<std::size_t>(n + 2) * dim;
+    const double* NEP_RESTRICT w0_3 = w0 + static_cast<std::size_t>(n + 3) * dim;
+    __m512d s0 = _mm512_set1_pd(-b0[n + 0]);
+    __m512d s1 = _mm512_set1_pd(-b0[n + 1]);
+    __m512d s2 = _mm512_set1_pd(-b0[n + 2]);
+    __m512d s3 = _mm512_set1_pd(-b0[n + 3]);
+    for (int d = 0; d < dim; ++d) {
+      const __m512d qv = _mm512_loadu_pd(q_soa + static_cast<std::size_t>(d) * 8);
+      s0 = _mm512_fmadd_pd(_mm512_set1_pd(w0_0[d]), qv, s0);
+      s1 = _mm512_fmadd_pd(_mm512_set1_pd(w0_1[d]), qv, s1);
+      s2 = _mm512_fmadd_pd(_mm512_set1_pd(w0_2[d]), qv, s2);
+      s3 = _mm512_fmadd_pd(_mm512_set1_pd(w0_3[d]), qv, s3);
+    }
+    alignas(64) double t0[8], t1[8], t2[8], t3[8];
+    _mm512_store_pd(t0, s0);
+    _mm512_store_pd(t1, s1);
+    _mm512_store_pd(t2, s2);
+    _mm512_store_pd(t3, s3);
+    for (int b = 0; b < count; ++b) {
+      t0[b] = tanh(t0[b]);
+      t1[b] = tanh(t1[b]);
+      t2[b] = tanh(t2[b]);
+      t3[b] = tanh(t3[b]);
+    }
+    for (int b = count; b < 8; ++b) {
+      t0[b] = 0.0; t1[b] = 0.0; t2[b] = 0.0; t3[b] = 0.0;
+    }
+    const __m512d x0 = _mm512_load_pd(t0);
+    const __m512d x1 = _mm512_load_pd(t1);
+    const __m512d x2 = _mm512_load_pd(t2);
+    const __m512d x3 = _mm512_load_pd(t3);
+    const __m512d v_one = _mm512_set1_pd(1.0);
+    const __m512d vw1_0 = _mm512_set1_pd(w1[n + 0]);
+    const __m512d vw1_1 = _mm512_set1_pd(w1[n + 1]);
+    const __m512d vw1_2 = _mm512_set1_pd(w1[n + 2]);
+    const __m512d vw1_3 = _mm512_set1_pd(w1[n + 3]);
+    v_energy = _mm512_fmadd_pd(vw1_0, x0, v_energy);
+    v_energy = _mm512_fmadd_pd(vw1_1, x1, v_energy);
+    v_energy = _mm512_fmadd_pd(vw1_2, x2, v_energy);
+    v_energy = _mm512_fmadd_pd(vw1_3, x3, v_energy);
+    const __m512d c0 = _mm512_mul_pd(vw1_0, _mm512_fnmadd_pd(x0, x0, v_one));
+    const __m512d c1 = _mm512_mul_pd(vw1_1, _mm512_fnmadd_pd(x1, x1, v_one));
+    const __m512d c2 = _mm512_mul_pd(vw1_2, _mm512_fnmadd_pd(x2, x2, v_one));
+    const __m512d c3 = _mm512_mul_pd(vw1_3, _mm512_fnmadd_pd(x3, x3, v_one));
+    for (int d = 0; d < dim; ++d) {
+      double* NEP_RESTRICT dst = fp_soa + static_cast<std::size_t>(d) * 8;
+      __m512d fp = _mm512_loadu_pd(dst);
+      fp = _mm512_fmadd_pd(_mm512_set1_pd(w0_0[d]), c0, fp);
+      fp = _mm512_fmadd_pd(_mm512_set1_pd(w0_1[d]), c1, fp);
+      fp = _mm512_fmadd_pd(_mm512_set1_pd(w0_2[d]), c2, fp);
+      fp = _mm512_fmadd_pd(_mm512_set1_pd(w0_3[d]), c3, fp);
+      _mm512_storeu_pd(dst, fp);
+    }
+  }
+  for (; n < num_neurons1; ++n) {
+    const double* NEP_RESTRICT w0_n = w0 + static_cast<std::size_t>(n) * dim;
+    __m512d s = _mm512_set1_pd(-b0[n]);
+    for (int d = 0; d < dim; ++d) {
+      s = _mm512_fmadd_pd(
+        _mm512_set1_pd(w0_n[d]),
+        _mm512_loadu_pd(q_soa + static_cast<std::size_t>(d) * 8),
+        s);
+    }
+    alignas(64) double tv[8];
+    _mm512_store_pd(tv, s);
+    for (int b = 0; b < count; ++b) {
+      tv[b] = tanh(tv[b]);
+    }
+    for (int b = count; b < 8; ++b) {
+      tv[b] = 0.0;
+    }
+    const __m512d x = _mm512_load_pd(tv);
+    const __m512d vw1 = _mm512_set1_pd(w1[n]);
+    v_energy = _mm512_fmadd_pd(vw1, x, v_energy);
+    const __m512d c = _mm512_mul_pd(vw1, _mm512_fnmadd_pd(x, x, _mm512_set1_pd(1.0)));
+    for (int d = 0; d < dim; ++d) {
+      double* NEP_RESTRICT dst = fp_soa + static_cast<std::size_t>(d) * 8;
+      __m512d fp = _mm512_loadu_pd(dst);
+      fp = _mm512_fmadd_pd(_mm512_set1_pd(w0_n[d]), c, fp);
+      _mm512_storeu_pd(dst, fp);
+    }
+  }
+  _mm512_storeu_pd(energies, v_energy);
+#else
+  for (int n = 0; n < num_neurons1; ++n) {
+    const double* NEP_RESTRICT w0_n = w0 + static_cast<std::size_t>(n) * dim;
+    double s[8];
+    for (int b = 0; b < 8; ++b) s[b] = -b0[n];
+    for (int d = 0; d < dim; ++d) {
+      const double w = w0_n[d];
+      const double* NEP_RESTRICT qd = q_soa + static_cast<std::size_t>(d) * 8;
+      for (int b = 0; b < 8; ++b) {
+        s[b] += w * qd[b];
+      }
+    }
+    double c[8];
+    for (int b = 0; b < count; ++b) {
+      const double x = tanh(s[b]);
+      energies[b] += w1[n] * x;
+      c[b] = w1[n] * (1.0 - x * x);
+    }
+    for (int b = count; b < 8; ++b) c[b] = 0.0;
+    for (int d = 0; d < dim; ++d) {
+      const double w = w0_n[d];
+      double* NEP_RESTRICT fpd = fp_soa + static_cast<std::size_t>(d) * 8;
+      for (int b = 0; b < 8; ++b) {
+        fpd[b] += w * c[b];
+      }
+    }
+  }
+#endif
 }
 
 void apply_ann_two_layers(
@@ -1403,14 +1588,23 @@ void accumulate_f12_extra_terms(
   double fn2 = fn * d12inv;
 
   if (has_q_222) {
-    get_f12_4body(d12, d12inv, fn2, fnp2, Fp[(L_index++) * n_max_angular_plus_1 + n], s2, r12, f12);
+    const int q_idx = L_index++;
+    if (L_max >= 2) {
+      get_f12_4body(d12, d12inv, fn2, fnp2, Fp[q_idx * n_max_angular_plus_1 + n], s2, r12, f12);
+    }
   }
   if (has_q_1111) {
-    get_f12_5body(d12, d12inv, fn, fnp, Fp[(L_index++) * n_max_angular_plus_1 + n], s1, r12, f12);
+    const int q_idx = L_index++;
+    if (L_max >= 1) {
+      get_f12_5body(d12, d12inv, fn, fnp, Fp[q_idx * n_max_angular_plus_1 + n], s1, r12, f12);
+    }
   }
   if (has_q_112) {
-    get_f12_4body_2(
-      d12, d12inv, fn, fnp, fn2, fnp2, Fp[(L_index++) * n_max_angular_plus_1 + n], s1, s2, r12, f12);
+    const int q_idx = L_index++;
+    if (L_max >= 2) {
+      get_f12_4body_2(
+        d12, d12inv, fn, fnp, fn2, fnp2, Fp[q_idx * n_max_angular_plus_1 + n], s1, s2, r12, f12);
+    }
   }
 
   if (has_q_123 || has_q_233) {
@@ -1422,35 +1616,44 @@ void accumulate_f12_extra_terms(
       sum_fxyz[n * NUM_OF_ABC + 12], sum_fxyz[n * NUM_OF_ABC + 13],
       sum_fxyz[n * NUM_OF_ABC + 14]};
     if (has_q_123) {
-      get_f12_4body_123(
-        d12, d12inv, fn, fnp, fn2, fnp2, fn3, fnp3,
-        Fp[(L_index++) * n_max_angular_plus_1 + n], s1, s2, s3, r12, f12);
+      const int q_idx = L_index++;
+      if (L_max >= 3) {
+        get_f12_4body_123(
+          d12, d12inv, fn, fnp, fn2, fnp2, fn3, fnp3,
+          Fp[q_idx * n_max_angular_plus_1 + n], s1, s2, s3, r12, f12);
+      }
     }
     if (has_q_233) {
-      get_f12_4body_233(
-        d12, d12inv, fn2, fnp2, fn3, fnp3,
-        Fp[(L_index++) * n_max_angular_plus_1 + n], s2, s3, r12, f12);
+      const int q_idx = L_index++;
+      if (L_max >= 3) {
+        get_f12_4body_233(
+          d12, d12inv, fn2, fnp2, fn3, fnp3,
+          Fp[q_idx * n_max_angular_plus_1 + n], s2, s3, r12, f12);
+      }
     }
   }
   if (has_q_134) {
-    double fnp3 = fnp2 * d12inv - fn2 * d12inv * d12inv;
-    double fn3 = fn2 * d12inv;
-    double s3[7] = {
-      sum_fxyz[n * NUM_OF_ABC + 8],  sum_fxyz[n * NUM_OF_ABC + 9],
-      sum_fxyz[n * NUM_OF_ABC + 10], sum_fxyz[n * NUM_OF_ABC + 11],
-      sum_fxyz[n * NUM_OF_ABC + 12], sum_fxyz[n * NUM_OF_ABC + 13],
-      sum_fxyz[n * NUM_OF_ABC + 14]};
-    double fnp4 = fnp3 * d12inv - fn3 * d12inv * d12inv;
-    double fn4 = fn3 * d12inv;
-    double s4[9] = {
-      sum_fxyz[n * NUM_OF_ABC + 15], sum_fxyz[n * NUM_OF_ABC + 16],
-      sum_fxyz[n * NUM_OF_ABC + 17], sum_fxyz[n * NUM_OF_ABC + 18],
-      sum_fxyz[n * NUM_OF_ABC + 19], sum_fxyz[n * NUM_OF_ABC + 20],
-      sum_fxyz[n * NUM_OF_ABC + 21], sum_fxyz[n * NUM_OF_ABC + 22],
-      sum_fxyz[n * NUM_OF_ABC + 23]};
-    get_f12_4body_134(
-      d12, d12inv, fn, fnp, fn3, fnp3, fn4, fnp4,
-      Fp[(L_index++) * n_max_angular_plus_1 + n], s1, s3, s4, r12, f12);
+    const int q_idx = L_index++;
+    if (L_max >= 4) {
+      double fnp3 = fnp2 * d12inv - fn2 * d12inv * d12inv;
+      double fn3 = fn2 * d12inv;
+      double s3[7] = {
+        sum_fxyz[n * NUM_OF_ABC + 8],  sum_fxyz[n * NUM_OF_ABC + 9],
+        sum_fxyz[n * NUM_OF_ABC + 10], sum_fxyz[n * NUM_OF_ABC + 11],
+        sum_fxyz[n * NUM_OF_ABC + 12], sum_fxyz[n * NUM_OF_ABC + 13],
+        sum_fxyz[n * NUM_OF_ABC + 14]};
+      double fnp4 = fnp3 * d12inv - fn3 * d12inv * d12inv;
+      double fn4 = fn3 * d12inv;
+      double s4[9] = {
+        sum_fxyz[n * NUM_OF_ABC + 15], sum_fxyz[n * NUM_OF_ABC + 16],
+        sum_fxyz[n * NUM_OF_ABC + 17], sum_fxyz[n * NUM_OF_ABC + 18],
+        sum_fxyz[n * NUM_OF_ABC + 19], sum_fxyz[n * NUM_OF_ABC + 20],
+        sum_fxyz[n * NUM_OF_ABC + 21], sum_fxyz[n * NUM_OF_ABC + 22],
+        sum_fxyz[n * NUM_OF_ABC + 23]};
+      get_f12_4body_134(
+        d12, d12inv, fn, fnp, fn3, fnp3, fn4, fnp4,
+        Fp[q_idx * n_max_angular_plus_1 + n], s1, s3, s4, r12, f12);
+    }
   }
 }
 
@@ -2348,38 +2551,40 @@ void accumulate_f12_extra_terms_contracted_all_n(
 
     if (has_q_112) {
       const double fp = Fp[(L_index++) * n_max_angular_plus_1 + n];
-      const double fn1_factor = fp * fn1;
-      const double fnp1_factor = fp * fnp1 * d12inv;
-      const double fn2_factor = fp * fn2;
-      const double fnp2_factor = fp * fnp2 * d12inv;
+      if (L_max >= 2) {
+        const double fn1_factor = fp * fn1;
+        const double fnp1_factor = fp * fnp1 * d12inv;
+        const double fn2_factor = fp * fn2;
+        const double fnp2_factor = fp * fnp2 * d12inv;
 
-      double tmp0 = C4B2[0] * s1[0] * s1[0] + C4B2[2] * (s1[1] * s1[1] + s1[2] * s1[2]);
-      l2_fn[0] += tmp0 * fn2_factor;
-      l2_fnp[0] += tmp0 * fnp2_factor;
-      tmp0 = C4B2[1] * s1[0] * s1[1];
-      l2_fn[1] += tmp0 * fn2_factor;
-      l2_fnp[1] += tmp0 * fnp2_factor;
-      tmp0 = C4B2[1] * s1[0] * s1[2];
-      l2_fn[2] += tmp0 * fn2_factor;
-      l2_fnp[2] += tmp0 * fnp2_factor;
-      tmp0 = C4B2[3] * (s1[1] * s1[1] - s1[2] * s1[2]);
-      l2_fn[3] += tmp0 * fn2_factor;
-      l2_fnp[3] += tmp0 * fnp2_factor;
-      tmp0 = C4B2[4] * s1[1] * s1[2];
-      l2_fn[4] += tmp0 * fn2_factor;
-      l2_fnp[4] += tmp0 * fnp2_factor;
+        double tmp0 = C4B2[0] * s1[0] * s1[0] + C4B2[2] * (s1[1] * s1[1] + s1[2] * s1[2]);
+        l2_fn[0] += tmp0 * fn2_factor;
+        l2_fnp[0] += tmp0 * fnp2_factor;
+        tmp0 = C4B2[1] * s1[0] * s1[1];
+        l2_fn[1] += tmp0 * fn2_factor;
+        l2_fnp[1] += tmp0 * fnp2_factor;
+        tmp0 = C4B2[1] * s1[0] * s1[2];
+        l2_fn[2] += tmp0 * fn2_factor;
+        l2_fnp[2] += tmp0 * fnp2_factor;
+        tmp0 = C4B2[3] * (s1[1] * s1[1] - s1[2] * s1[2]);
+        l2_fn[3] += tmp0 * fn2_factor;
+        l2_fnp[3] += tmp0 * fnp2_factor;
+        tmp0 = C4B2[4] * s1[1] * s1[2];
+        l2_fn[4] += tmp0 * fn2_factor;
+        l2_fnp[4] += tmp0 * fnp2_factor;
 
-      tmp0 = C4B2[0] * 2.0 * s1[0] * s2[0] + C4B2[1] * (s1[1] * s2[1] + s1[2] * s2[2]);
-      l1_fn[0] += tmp0 * fn1_factor;
-      l1_fnp[0] += tmp0 * fnp1_factor;
-      tmp0 = C4B2[1] * s1[0] * s2[1] + C4B2[2] * s1[1] * s2[0] * 2.0 +
-             C4B2[3] * s1[1] * s2[3] * 2.0 + C4B2[4] * s1[2] * s2[4];
-      l1_fn[1] += tmp0 * fn1_factor;
-      l1_fnp[1] += tmp0 * fnp1_factor;
-      tmp0 = C4B2[1] * s1[0] * s2[2] + C4B2[2] * s1[2] * s2[0] * 2.0 -
-             C4B2[3] * s1[2] * s2[3] * 2.0 + C4B2[4] * s1[1] * s2[4];
-      l1_fn[2] += tmp0 * fn1_factor;
-      l1_fnp[2] += tmp0 * fnp1_factor;
+        tmp0 = C4B2[0] * 2.0 * s1[0] * s2[0] + C4B2[1] * (s1[1] * s2[1] + s1[2] * s2[2]);
+        l1_fn[0] += tmp0 * fn1_factor;
+        l1_fnp[0] += tmp0 * fnp1_factor;
+        tmp0 = C4B2[1] * s1[0] * s2[1] + C4B2[2] * s1[1] * s2[0] * 2.0 +
+               C4B2[3] * s1[1] * s2[3] * 2.0 + C4B2[4] * s1[2] * s2[4];
+        l1_fn[1] += tmp0 * fn1_factor;
+        l1_fnp[1] += tmp0 * fnp1_factor;
+        tmp0 = C4B2[1] * s1[0] * s2[2] + C4B2[2] * s1[2] * s2[0] * 2.0 -
+               C4B2[3] * s1[2] * s2[3] * 2.0 + C4B2[4] * s1[1] * s2[4];
+        l1_fn[2] += tmp0 * fn1_factor;
+        l1_fnp[2] += tmp0 * fnp1_factor;
+      }
     }
 
     if (has_q_123 || has_q_233 || has_q_134) {
@@ -2392,239 +2597,253 @@ void accumulate_f12_extra_terms_contracted_all_n(
 
       if (has_q_123) {
         const double fp = Fp[(L_index++) * n_max_angular_plus_1 + n];
-        const double fn1_factor = fp * fn1;
-        const double fnp1_factor = fp * fnp1 * d12inv;
-        const double fn2_factor = fp * fn2;
-        const double fnp2_factor = fp * fnp2 * d12inv;
-        const double fn3_factor = fp * fn3;
-        const double fnp3_factor = fp * fnp3 * d12inv;
+        if (L_max >= 3) {
+          const double fn1_factor = fp * fn1;
+          const double fnp1_factor = fp * fnp1 * d12inv;
+          const double fn2_factor = fp * fn2;
+          const double fnp2_factor = fp * fnp2 * d12inv;
+          const double fn3_factor = fp * fn3;
+          const double fnp3_factor = fp * fnp3 * d12inv;
 
-        double tmp0 = C4B_123[5] * s3[3] * s2[3] + C4B_123[5] * s3[4] * s2[4] +
-                      C4B_123[4] * s3[2] * s2[2] + C4B_123[1] * s2[0] * s3[0] +
-                      C4B_123[4] * s2[1] * s3[1];
-        l1_fn[0] += tmp0 * fn1_factor;
-        l1_fnp[0] += tmp0 * fnp1_factor;
-        tmp0 = -C4B_123[0] * s3[2] * s2[4] + C4B_123[6] * s3[3] * s2[1] +
-               C4B_123[6] * s3[4] * s2[2] + C4B_123[3] * s3[5] * s2[3] +
-               C4B_123[3] * s3[6] * s2[4] - C4B_123[2] * s2[1] * s3[0] +
-               C4B_123[1] * s2[0] * s3[1] - C4B_123[0] * s2[3] * s3[1];
-        l1_fn[1] += tmp0 * fn1_factor;
-        l1_fnp[1] += tmp0 * fnp1_factor;
-        tmp0 = C4B_123[6] * s3[4] * s2[1] - C4B_123[6] * s3[3] * s2[2] +
-               C4B_123[3] * s3[6] * s2[3] - C4B_123[3] * s3[5] * s2[4] +
-               C4B_123[1] * s3[2] * s2[0] + C4B_123[0] * s3[2] * s2[3] -
-               C4B_123[2] * s2[2] * s3[0] - C4B_123[0] * s2[4] * s3[1];
-        l1_fn[2] += tmp0 * fn1_factor;
-        l1_fnp[2] += tmp0 * fnp1_factor;
+          double tmp0 = C4B_123[5] * s3[3] * s2[3] + C4B_123[5] * s3[4] * s2[4] +
+                        C4B_123[4] * s3[2] * s2[2] + C4B_123[1] * s2[0] * s3[0] +
+                        C4B_123[4] * s2[1] * s3[1];
+          l1_fn[0] += tmp0 * fn1_factor;
+          l1_fnp[0] += tmp0 * fnp1_factor;
+          tmp0 = -C4B_123[0] * s3[2] * s2[4] + C4B_123[6] * s3[3] * s2[1] +
+                 C4B_123[6] * s3[4] * s2[2] + C4B_123[3] * s3[5] * s2[3] +
+                 C4B_123[3] * s3[6] * s2[4] - C4B_123[2] * s2[1] * s3[0] +
+                 C4B_123[1] * s2[0] * s3[1] - C4B_123[0] * s2[3] * s3[1];
+          l1_fn[1] += tmp0 * fn1_factor;
+          l1_fnp[1] += tmp0 * fnp1_factor;
+          tmp0 = C4B_123[6] * s3[4] * s2[1] - C4B_123[6] * s3[3] * s2[2] +
+                 C4B_123[3] * s3[6] * s2[3] - C4B_123[3] * s3[5] * s2[4] +
+                 C4B_123[1] * s3[2] * s2[0] + C4B_123[0] * s3[2] * s2[3] -
+                 C4B_123[2] * s2[2] * s3[0] - C4B_123[0] * s2[4] * s3[1];
+          l1_fn[2] += tmp0 * fn1_factor;
+          l1_fnp[2] += tmp0 * fnp1_factor;
 
-        tmp0 = C4B_123[1] * (s3[2] * s1[2] + s1[0] * s3[0] + s1[1] * s3[1]);
-        l2_fn[0] += tmp0 * fn2_factor;
-        l2_fnp[0] += tmp0 * fnp2_factor;
-        tmp0 = C4B_123[6] * s3[4] * s1[2] + C4B_123[4] * s1[0] * s3[1] +
-               C4B_123[6] * s1[1] * s3[3] - C4B_123[2] * s1[1] * s3[0];
-        l2_fn[1] += tmp0 * fn2_factor;
-        l2_fnp[1] += tmp0 * fnp2_factor;
-        tmp0 = -C4B_123[6] * s3[3] * s1[2] + C4B_123[4] * s3[2] * s1[0] -
-               C4B_123[2] * s1[2] * s3[0] + C4B_123[6] * s1[1] * s3[4];
-        l2_fn[2] += tmp0 * fn2_factor;
-        l2_fnp[2] += tmp0 * fnp2_factor;
-        tmp0 = C4B_123[5] * s1[0] * s3[3] + C4B_123[3] * s3[6] * s1[2] +
-               C4B_123[0] * s3[2] * s1[2] + C4B_123[3] * s1[1] * s3[5] -
-               C4B_123[0] * s1[1] * s3[1];
-        l2_fn[3] += tmp0 * fn2_factor;
-        l2_fnp[3] += tmp0 * fnp2_factor;
-        tmp0 = C4B_123[5] * s1[0] * s3[4] - C4B_123[3] * s3[5] * s1[2] -
-               C4B_123[0] * s3[2] * s1[1] - C4B_123[0] * s1[2] * s3[1] +
-               C4B_123[3] * s1[1] * s3[6];
-        l2_fn[4] += tmp0 * fn2_factor;
-        l2_fnp[4] += tmp0 * fnp2_factor;
+          tmp0 = C4B_123[1] * (s3[2] * s1[2] + s1[0] * s3[0] + s1[1] * s3[1]);
+          l2_fn[0] += tmp0 * fn2_factor;
+          l2_fnp[0] += tmp0 * fnp2_factor;
+          tmp0 = C4B_123[6] * s3[4] * s1[2] + C4B_123[4] * s1[0] * s3[1] +
+                 C4B_123[6] * s1[1] * s3[3] - C4B_123[2] * s1[1] * s3[0];
+          l2_fn[1] += tmp0 * fn2_factor;
+          l2_fnp[1] += tmp0 * fnp2_factor;
+          tmp0 = -C4B_123[6] * s3[3] * s1[2] + C4B_123[4] * s3[2] * s1[0] -
+                 C4B_123[2] * s1[2] * s3[0] + C4B_123[6] * s1[1] * s3[4];
+          l2_fn[2] += tmp0 * fn2_factor;
+          l2_fnp[2] += tmp0 * fnp2_factor;
+          tmp0 = C4B_123[5] * s1[0] * s3[3] + C4B_123[3] * s3[6] * s1[2] +
+                 C4B_123[0] * s3[2] * s1[2] + C4B_123[3] * s1[1] * s3[5] -
+                 C4B_123[0] * s1[1] * s3[1];
+          l2_fn[3] += tmp0 * fn2_factor;
+          l2_fnp[3] += tmp0 * fnp2_factor;
+          tmp0 = C4B_123[5] * s1[0] * s3[4] - C4B_123[3] * s3[5] * s1[2] -
+                 C4B_123[0] * s3[2] * s1[1] - C4B_123[0] * s1[2] * s3[1] +
+                 C4B_123[3] * s1[1] * s3[6];
+          l2_fn[4] += tmp0 * fn2_factor;
+          l2_fnp[4] += tmp0 * fnp2_factor;
 
-        tmp0 = C4B_123[1] * s1[0] * s2[0] - C4B_123[2] * (s1[2] * s2[2] + s1[1] * s2[1]);
-        l3_fn[0] += tmp0 * fn3_factor;
-        l3_fnp[0] += tmp0 * fnp3_factor;
-        tmp0 = C4B_123[4] * s1[0] * s2[1] + C4B_123[1] * s1[1] * s2[0] -
-               C4B_123[0] * (s1[2] * s2[4] + s1[1] * s2[3]);
-        l3_fn[1] += tmp0 * fn3_factor;
-        l3_fnp[1] += tmp0 * fnp3_factor;
-        tmp0 = C4B_123[4] * s1[0] * s2[2] + C4B_123[1] * s1[2] * s2[0] +
-               C4B_123[0] * (s1[2] * s2[3] - s1[1] * s2[4]);
-        l3_fn[2] += tmp0 * fn3_factor;
-        l3_fnp[2] += tmp0 * fnp3_factor;
-        tmp0 = -C4B_123[6] * s1[2] * s2[2] + C4B_123[5] * s1[0] * s2[3] +
-               C4B_123[6] * s1[1] * s2[1];
-        l3_fn[3] += tmp0 * fn3_factor;
-        l3_fnp[3] += tmp0 * fnp3_factor;
-        tmp0 = C4B_123[6] * (s1[2] * s2[1] + s1[1] * s2[2]) + C4B_123[5] * s1[0] * s2[4];
-        l3_fn[4] += tmp0 * fn3_factor;
-        l3_fnp[4] += tmp0 * fnp3_factor;
-        tmp0 = C4B_123[3] * (-s1[2] * s2[4] + s1[1] * s2[3]);
-        l3_fn[5] += tmp0 * fn3_factor;
-        l3_fnp[5] += tmp0 * fnp3_factor;
-        tmp0 = C4B_123[3] * (s1[2] * s2[3] + s1[1] * s2[4]);
-        l3_fn[6] += tmp0 * fn3_factor;
-        l3_fnp[6] += tmp0 * fnp3_factor;
+          tmp0 = C4B_123[1] * s1[0] * s2[0] - C4B_123[2] * (s1[2] * s2[2] + s1[1] * s2[1]);
+          l3_fn[0] += tmp0 * fn3_factor;
+          l3_fnp[0] += tmp0 * fnp3_factor;
+          tmp0 = C4B_123[4] * s1[0] * s2[1] + C4B_123[1] * s1[1] * s2[0] -
+                 C4B_123[0] * (s1[2] * s2[4] + s1[1] * s2[3]);
+          l3_fn[1] += tmp0 * fn3_factor;
+          l3_fnp[1] += tmp0 * fnp3_factor;
+          tmp0 = C4B_123[4] * s1[0] * s2[2] + C4B_123[1] * s1[2] * s2[0] +
+                 C4B_123[0] * (s1[2] * s2[3] - s1[1] * s2[4]);
+          l3_fn[2] += tmp0 * fn3_factor;
+          l3_fnp[2] += tmp0 * fnp3_factor;
+          tmp0 = -C4B_123[6] * s1[2] * s2[2] + C4B_123[5] * s1[0] * s2[3] +
+                 C4B_123[6] * s1[1] * s2[1];
+          l3_fn[3] += tmp0 * fn3_factor;
+          l3_fnp[3] += tmp0 * fnp3_factor;
+          tmp0 = C4B_123[6] * (s1[2] * s2[1] + s1[1] * s2[2]) + C4B_123[5] * s1[0] * s2[4];
+          l3_fn[4] += tmp0 * fn3_factor;
+          l3_fnp[4] += tmp0 * fnp3_factor;
+          tmp0 = C4B_123[3] * (-s1[2] * s2[4] + s1[1] * s2[3]);
+          l3_fn[5] += tmp0 * fn3_factor;
+          l3_fnp[5] += tmp0 * fnp3_factor;
+          tmp0 = C4B_123[3] * (s1[2] * s2[3] + s1[1] * s2[4]);
+          l3_fn[6] += tmp0 * fn3_factor;
+          l3_fnp[6] += tmp0 * fnp3_factor;
+        }
       }
 
       if (has_q_233) {
         const double fp = Fp[(L_index++) * n_max_angular_plus_1 + n];
-        const double fn2_factor = fp * fn2;
-        const double fnp2_factor = fp * fnp2 * d12inv;
-        const double fn3_factor = fp * fn3;
-        const double fnp3_factor = fp * fnp3 * d12inv;
+        if (L_max >= 3) {
+          const double fn2_factor = fp * fn2;
+          const double fnp2_factor = fp * fnp2 * d12inv;
+          const double fn3_factor = fp * fn3;
+          const double fnp3_factor = fp * fnp3 * d12inv;
 
-        double tmp0 = C4B_233[0] * s3[0] * s3[0] + C4B_233[1] * (s3[2] * s3[2] + s3[1] * s3[1]) -
-                      C4B_233[4] * (s3[5] * s3[5] + s3[6] * s3[6]);
-        l2_fn[0] += tmp0 * fn2_factor;
-        l2_fnp[0] += tmp0 * fnp2_factor;
-        tmp0 = C4B_233[3] * s3[0] * s3[1] + C4B_233[8] * (s3[3] * s3[1] + s3[2] * s3[4]) +
-               C4B_233[9] * (s3[4] * s3[6] + s3[5] * s3[3]);
-        l2_fn[1] += tmp0 * fn2_factor;
-        l2_fnp[1] += tmp0 * fnp2_factor;
-        tmp0 = C4B_233[3] * s3[2] * s3[0] + C4B_233[8] * (s3[4] * s3[1] - s3[2] * s3[3]) +
-               C4B_233[9] * (s3[3] * s3[6] - s3[5] * s3[4]);
-        l2_fn[2] += tmp0 * fn2_factor;
-        l2_fnp[2] += tmp0 * fnp2_factor;
-        tmp0 = C4B_233[2] * (-s3[2] * s3[2] + s3[1] * s3[1]) -
-               C4B_233[5] * (s3[5] * s3[1] + s3[2] * s3[6]) - C4B_233[7] * s3[3] * s3[0];
-        l2_fn[3] += tmp0 * fn2_factor;
-        l2_fnp[3] += tmp0 * fnp2_factor;
-        tmp0 = C4B_233[5] * (-s3[6] * s3[1] + s3[2] * s3[5]) + C4B_233[6] * s3[2] * s3[1] -
-               C4B_233[7] * s3[4] * s3[0];
-        l2_fn[4] += tmp0 * fn2_factor;
-        l2_fnp[4] += tmp0 * fnp2_factor;
+          double tmp0 = C4B_233[0] * s3[0] * s3[0] + C4B_233[1] * (s3[2] * s3[2] + s3[1] * s3[1]) -
+                        C4B_233[4] * (s3[5] * s3[5] + s3[6] * s3[6]);
+          l2_fn[0] += tmp0 * fn2_factor;
+          l2_fnp[0] += tmp0 * fnp2_factor;
+          tmp0 = C4B_233[3] * s3[0] * s3[1] + C4B_233[8] * (s3[3] * s3[1] + s3[2] * s3[4]) +
+                 C4B_233[9] * (s3[4] * s3[6] + s3[5] * s3[3]);
+          l2_fn[1] += tmp0 * fn2_factor;
+          l2_fnp[1] += tmp0 * fnp2_factor;
+          tmp0 = C4B_233[3] * s3[2] * s3[0] + C4B_233[8] * (s3[4] * s3[1] - s3[2] * s3[3]) +
+                 C4B_233[9] * (s3[3] * s3[6] - s3[5] * s3[4]);
+          l2_fn[2] += tmp0 * fn2_factor;
+          l2_fnp[2] += tmp0 * fnp2_factor;
+          tmp0 = C4B_233[2] * (-s3[2] * s3[2] + s3[1] * s3[1]) -
+                 C4B_233[5] * (s3[5] * s3[1] + s3[2] * s3[6]) - C4B_233[7] * s3[3] * s3[0];
+          l2_fn[3] += tmp0 * fn2_factor;
+          l2_fnp[3] += tmp0 * fnp2_factor;
+          tmp0 = C4B_233[5] * (-s3[6] * s3[1] + s3[2] * s3[5]) + C4B_233[6] * s3[2] * s3[1] -
+                 C4B_233[7] * s3[4] * s3[0];
+          l2_fn[4] += tmp0 * fn2_factor;
+          l2_fnp[4] += tmp0 * fnp2_factor;
 
-        tmp0 = 2.0 * C4B_233[0] * s2[0] * s3[0] + C4B_233[3] * (s2[1] * s3[1] + s2[2] * s3[2]) -
-               C4B_233[7] * (s2[3] * s3[3] + s2[4] * s3[4]);
-        l3_fn[0] += tmp0 * fn3_factor;
-        l3_fnp[0] += tmp0 * fnp3_factor;
-        tmp0 = 2.0 * C4B_233[1] * s2[0] * s3[1] + 2.0 * C4B_233[2] * s2[3] * s3[1] +
-               C4B_233[3] * s2[1] * s3[0] - C4B_233[5] * (s2[4] * s3[6] + s2[3] * s3[5]) +
-               C4B_233[6] * s2[4] * s3[2] + C4B_233[8] * (s2[1] * s3[3] + s2[2] * s3[4]);
-        l3_fn[1] += tmp0 * fn3_factor;
-        l3_fnp[1] += tmp0 * fnp3_factor;
-        tmp0 = 2.0 * C4B_233[1] * s2[0] * s3[2] - 2.0 * C4B_233[2] * s2[3] * s3[2] +
-               C4B_233[3] * s2[2] * s3[0] + C4B_233[5] * (-s2[3] * s3[6] + s2[4] * s3[5]) +
-               C4B_233[6] * s2[4] * s3[1] + C4B_233[8] * (s2[1] * s3[4] - s2[2] * s3[3]);
-        l3_fn[2] += tmp0 * fn3_factor;
-        l3_fnp[2] += tmp0 * fnp3_factor;
-        tmp0 = -C4B_233[7] * s2[3] * s3[0] + C4B_233[8] * (s2[1] * s3[1] - s2[2] * s3[2]) +
-               C4B_233[9] * (s2[2] * s3[6] + s2[1] * s3[5]);
-        l3_fn[3] += tmp0 * fn3_factor;
-        l3_fnp[3] += tmp0 * fnp3_factor;
-        tmp0 = -C4B_233[7] * s2[4] * s3[0] + C4B_233[8] * (s2[2] * s3[1] + s2[1] * s3[2]) +
-               C4B_233[9] * (s2[1] * s3[6] - s2[2] * s3[5]);
-        l3_fn[4] += tmp0 * fn3_factor;
-        l3_fnp[4] += tmp0 * fnp3_factor;
-        tmp0 = -2.0 * C4B_233[4] * s2[0] * s3[5] + C4B_233[5] * (s2[4] * s3[2] - s2[3] * s3[1]) +
-               C4B_233[9] * (s2[1] * s3[3] - s2[2] * s3[4]);
-        l3_fn[5] += tmp0 * fn3_factor;
-        l3_fnp[5] += tmp0 * fnp3_factor;
-        tmp0 = -2.0 * C4B_233[4] * s2[0] * s3[6] - C4B_233[5] * (s2[3] * s3[2] + s2[4] * s3[1]) +
-               C4B_233[9] * (s2[1] * s3[4] + s2[2] * s3[3]);
-        l3_fn[6] += tmp0 * fn3_factor;
-        l3_fnp[6] += tmp0 * fnp3_factor;
+          tmp0 = 2.0 * C4B_233[0] * s2[0] * s3[0] + C4B_233[3] * (s2[1] * s3[1] + s2[2] * s3[2]) -
+                 C4B_233[7] * (s2[3] * s3[3] + s2[4] * s3[4]);
+          l3_fn[0] += tmp0 * fn3_factor;
+          l3_fnp[0] += tmp0 * fnp3_factor;
+          tmp0 = 2.0 * C4B_233[1] * s2[0] * s3[1] + 2.0 * C4B_233[2] * s2[3] * s3[1] +
+                 C4B_233[3] * s2[1] * s3[0] - C4B_233[5] * (s2[4] * s3[6] + s2[3] * s3[5]) +
+                 C4B_233[6] * s2[4] * s3[2] + C4B_233[8] * (s2[1] * s3[3] + s2[2] * s3[4]);
+          l3_fn[1] += tmp0 * fn3_factor;
+          l3_fnp[1] += tmp0 * fnp3_factor;
+          tmp0 = 2.0 * C4B_233[1] * s2[0] * s3[2] - 2.0 * C4B_233[2] * s2[3] * s3[2] +
+                 C4B_233[3] * s2[2] * s3[0] + C4B_233[5] * (-s2[3] * s3[6] + s2[4] * s3[5]) +
+                 C4B_233[6] * s2[4] * s3[1] + C4B_233[8] * (s2[1] * s3[4] - s2[2] * s3[3]);
+          l3_fn[2] += tmp0 * fn3_factor;
+          l3_fnp[2] += tmp0 * fnp3_factor;
+          tmp0 = -C4B_233[7] * s2[3] * s3[0] + C4B_233[8] * (s2[1] * s3[1] - s2[2] * s3[2]) +
+                 C4B_233[9] * (s2[2] * s3[6] + s2[1] * s3[5]);
+          l3_fn[3] += tmp0 * fn3_factor;
+          l3_fnp[3] += tmp0 * fnp3_factor;
+          tmp0 = -C4B_233[7] * s2[4] * s3[0] + C4B_233[8] * (s2[2] * s3[1] + s2[1] * s3[2]) +
+                 C4B_233[9] * (s2[1] * s3[6] - s2[2] * s3[5]);
+          l3_fn[4] += tmp0 * fn3_factor;
+          l3_fnp[4] += tmp0 * fnp3_factor;
+          tmp0 = -2.0 * C4B_233[4] * s2[0] * s3[5] + C4B_233[5] * (s2[4] * s3[2] - s2[3] * s3[1]) +
+                 C4B_233[9] * (s2[1] * s3[3] - s2[2] * s3[4]);
+          l3_fn[5] += tmp0 * fn3_factor;
+          l3_fnp[5] += tmp0 * fnp3_factor;
+          tmp0 = -2.0 * C4B_233[4] * s2[0] * s3[6] - C4B_233[5] * (s2[3] * s3[2] + s2[4] * s3[1]) +
+                 C4B_233[9] * (s2[1] * s3[4] + s2[2] * s3[3]);
+          l3_fn[6] += tmp0 * fn3_factor;
+          l3_fnp[6] += tmp0 * fnp3_factor;
+        }
       }
 
       if (has_q_134) {
-        const double s4[9] = {
-          sum_fxyz[offset + 15], sum_fxyz[offset + 16], sum_fxyz[offset + 17],
-          sum_fxyz[offset + 18], sum_fxyz[offset + 19], sum_fxyz[offset + 20],
-          sum_fxyz[offset + 21], sum_fxyz[offset + 22], sum_fxyz[offset + 23]};
-        const double fn4 = fn3 * d12inv;
-        const double fnp4 = fnp3 * d12inv - fn3 * d12inv2;
         const double fp = Fp[(L_index++) * n_max_angular_plus_1 + n];
-        const double fn1_factor = fp * fn1;
-        const double fnp1_factor = fp * fnp1 * d12inv;
-        const double fn3_factor = fp * fn3;
-        const double fnp3_factor = fp * fnp3 * d12inv;
-        const double fn4_factor = fp * fn4;
-        const double fnp4_factor = fp * fnp4 * d12inv;
+        if (L_max >= 4) {
+          const double s4[9] = {
+            sum_fxyz[offset + 15], sum_fxyz[offset + 16], sum_fxyz[offset + 17],
+            sum_fxyz[offset + 18], sum_fxyz[offset + 19], sum_fxyz[offset + 20],
+            sum_fxyz[offset + 21], sum_fxyz[offset + 22], sum_fxyz[offset + 23]};
+          const double fn4 = fn3 * d12inv;
+          const double fnp4 = fnp3 * d12inv - fn3 * d12inv2;
+          const double fn1_factor = fp * fn1;
+          const double fnp1_factor = fp * fnp1 * d12inv;
+          const double fn3_factor = fp * fn3;
+          const double fnp3_factor = fp * fnp3 * d12inv;
+          const double fn4_factor = fp * fn4;
+          const double fnp4_factor = fp * fnp4 * d12inv;
 
-        double tmp0 = C4B_134[1] * s4[0] * s3[0] + C4B_134[5] * (s3[2] * s4[2] + s4[1] * s3[1]) +
-                      C4B_134[7] * (s3[3] * s4[3] + s3[4] * s4[4]) +
-                      C4B_134[8] * (s3[5] * s4[5] + s3[6] * s4[6]);
-        l1_fn[0] += tmp0 * fn1_factor;
-        l1_fnp[0] += tmp0 * fnp1_factor;
-        tmp0 = -C4B_134[0] * s4[0] * s3[1] - C4B_134[2] * (s3[5] * s4[3] + s3[6] * s4[4]) +
-               C4B_134[3] * (s3[2] * s4[4] + s4[3] * s3[1]) + C4B_134[4] * s4[1] * s3[0] -
-               C4B_134[5] * (s3[3] * s4[1] + s3[4] * s4[2]) +
-               C4B_134[6] * (s3[5] * s4[7] + s3[6] * s4[8]) +
-               C4B_134[9] * (s3[3] * s4[5] + s3[4] * s4[6]);
-        l1_fn[1] += tmp0 * fn1_factor;
-        l1_fnp[1] += tmp0 * fnp1_factor;
-        tmp0 = -C4B_134[0] * s3[2] * s4[0] + C4B_134[2] * (-s3[6] * s4[3] + s3[5] * s4[4]) +
-               C4B_134[3] * (-s3[2] * s4[3] + s4[4] * s3[1]) + C4B_134[4] * s4[2] * s3[0] +
-               C4B_134[5] * (-s3[4] * s4[1] + s3[3] * s4[2]) +
-               C4B_134[6] * (-s3[6] * s4[7] + s3[5] * s4[8]) +
-               C4B_134[9] * (-s3[4] * s4[5] + s3[3] * s4[6]);
-        l1_fn[2] += tmp0 * fn1_factor;
-        l1_fnp[2] += tmp0 * fnp1_factor;
+          double tmp0 = C4B_134[1] * s4[0] * s3[0] + C4B_134[5] * (s3[2] * s4[2] + s4[1] * s3[1]) +
+                        C4B_134[7] * (s3[3] * s4[3] + s3[4] * s4[4]) +
+                        C4B_134[8] * (s3[5] * s4[5] + s3[6] * s4[6]);
+          l1_fn[0] += tmp0 * fn1_factor;
+          l1_fnp[0] += tmp0 * fnp1_factor;
+          tmp0 = -C4B_134[0] * s4[0] * s3[1] - C4B_134[2] * (s3[5] * s4[3] + s3[6] * s4[4]) +
+                 C4B_134[3] * (s3[2] * s4[4] + s4[3] * s3[1]) + C4B_134[4] * s4[1] * s3[0] -
+                 C4B_134[5] * (s3[3] * s4[1] + s3[4] * s4[2]) +
+                 C4B_134[6] * (s3[5] * s4[7] + s3[6] * s4[8]) +
+                 C4B_134[9] * (s3[3] * s4[5] + s3[4] * s4[6]);
+          l1_fn[1] += tmp0 * fn1_factor;
+          l1_fnp[1] += tmp0 * fnp1_factor;
+          tmp0 = -C4B_134[0] * s3[2] * s4[0] + C4B_134[2] * (-s3[6] * s4[3] + s3[5] * s4[4]) +
+                 C4B_134[3] * (-s3[2] * s4[3] + s4[4] * s3[1]) + C4B_134[4] * s4[2] * s3[0] +
+                 C4B_134[5] * (-s3[4] * s4[1] + s3[3] * s4[2]) +
+                 C4B_134[6] * (-s3[6] * s4[7] + s3[5] * s4[8]) +
+                 C4B_134[9] * (-s3[4] * s4[5] + s3[3] * s4[6]);
+          l1_fn[2] += tmp0 * fn1_factor;
+          l1_fnp[2] += tmp0 * fnp1_factor;
 
-        tmp0 = C4B_134[1] * s1[0] * s4[0] + C4B_134[4] * (s1[1] * s4[1] + s1[2] * s4[2]);
-        l3_fn[0] += tmp0 * fn3_factor;
-        l3_fnp[0] += tmp0 * fnp3_factor;
-        tmp0 = -C4B_134[0] * s1[1] * s4[0] + C4B_134[3] * (s1[1] * s4[3] + s1[2] * s4[4]) +
-               C4B_134[5] * s1[0] * s4[1];
-        l3_fn[1] += tmp0 * fn3_factor;
-        l3_fnp[1] += tmp0 * fnp3_factor;
-        tmp0 = -C4B_134[0] * s4[0] * s1[2] + C4B_134[3] * (-s4[3] * s1[2] + s1[1] * s4[4]) +
-               C4B_134[5] * s1[0] * s4[2];
-        l3_fn[2] += tmp0 * fn3_factor;
-        l3_fnp[2] += tmp0 * fnp3_factor;
-        tmp0 = C4B_134[5] * (-s1[1] * s4[1] + s1[2] * s4[2]) + C4B_134[7] * s1[0] * s4[3] +
-               C4B_134[9] * (s1[1] * s4[5] + s1[2] * s4[6]);
-        l3_fn[3] += tmp0 * fn3_factor;
-        l3_fnp[3] += tmp0 * fnp3_factor;
-        tmp0 = -C4B_134[5] * (s1[1] * s4[2] + s1[2] * s4[1]) + C4B_134[7] * s1[0] * s4[4] +
-               C4B_134[9] * (s1[1] * s4[6] - s1[2] * s4[5]);
-        l3_fn[4] += tmp0 * fn3_factor;
-        l3_fnp[4] += tmp0 * fnp3_factor;
-        tmp0 = C4B_134[2] * (-s1[1] * s4[3] + s1[2] * s4[4]) +
-               C4B_134[6] * (s1[1] * s4[7] + s1[2] * s4[8]) + C4B_134[8] * s1[0] * s4[5];
-        l3_fn[5] += tmp0 * fn3_factor;
-        l3_fnp[5] += tmp0 * fnp3_factor;
-        tmp0 = C4B_134[2] * (-s1[1] * s4[4] - s1[2] * s4[3]) +
-               C4B_134[6] * (s1[1] * s4[8] - s1[2] * s4[7]) + C4B_134[8] * s1[0] * s4[6];
-        l3_fn[6] += tmp0 * fn3_factor;
-        l3_fnp[6] += tmp0 * fnp3_factor;
+          tmp0 = C4B_134[1] * s1[0] * s4[0] + C4B_134[4] * (s1[1] * s4[1] + s1[2] * s4[2]);
+          l3_fn[0] += tmp0 * fn3_factor;
+          l3_fnp[0] += tmp0 * fnp3_factor;
+          tmp0 = -C4B_134[0] * s1[1] * s4[0] + C4B_134[3] * (s1[1] * s4[3] + s1[2] * s4[4]) +
+                 C4B_134[5] * s1[0] * s4[1];
+          l3_fn[1] += tmp0 * fn3_factor;
+          l3_fnp[1] += tmp0 * fnp3_factor;
+          tmp0 = -C4B_134[0] * s4[0] * s1[2] + C4B_134[3] * (-s4[3] * s1[2] + s1[1] * s4[4]) +
+                 C4B_134[5] * s1[0] * s4[2];
+          l3_fn[2] += tmp0 * fn3_factor;
+          l3_fnp[2] += tmp0 * fnp3_factor;
+          tmp0 = C4B_134[5] * (-s1[1] * s4[1] + s1[2] * s4[2]) + C4B_134[7] * s1[0] * s4[3] +
+                 C4B_134[9] * (s1[1] * s4[5] + s1[2] * s4[6]);
+          l3_fn[3] += tmp0 * fn3_factor;
+          l3_fnp[3] += tmp0 * fnp3_factor;
+          tmp0 = -C4B_134[5] * (s1[1] * s4[2] + s1[2] * s4[1]) + C4B_134[7] * s1[0] * s4[4] +
+                 C4B_134[9] * (s1[1] * s4[6] - s1[2] * s4[5]);
+          l3_fn[4] += tmp0 * fn3_factor;
+          l3_fnp[4] += tmp0 * fnp3_factor;
+          tmp0 = C4B_134[2] * (-s1[1] * s4[3] + s1[2] * s4[4]) +
+                 C4B_134[6] * (s1[1] * s4[7] + s1[2] * s4[8]) + C4B_134[8] * s1[0] * s4[5];
+          l3_fn[5] += tmp0 * fn3_factor;
+          l3_fnp[5] += tmp0 * fnp3_factor;
+          tmp0 = C4B_134[2] * (-s1[1] * s4[4] - s1[2] * s4[3]) +
+                 C4B_134[6] * (s1[1] * s4[8] - s1[2] * s4[7]) + C4B_134[8] * s1[0] * s4[6];
+          l3_fn[6] += tmp0 * fn3_factor;
+          l3_fnp[6] += tmp0 * fnp3_factor;
 
-        tmp0 = -C4B_134[0] * (s3[2] * s1[2] + s1[1] * s3[1]) + C4B_134[1] * s1[0] * s3[0];
-        l4_fn[0] += tmp0 * fn4_factor;
-        l4_fnp[0] += tmp0 * fnp4_factor;
-        tmp0 = C4B_134[4] * s1[1] * s3[0] + C4B_134[5] * (s1[0] * s3[1] - s1[1] * s3[3] - s1[2] * s3[4]);
-        l4_fn[1] += tmp0 * fn4_factor;
-        l4_fnp[1] += tmp0 * fnp4_factor;
-        tmp0 = C4B_134[4] * s1[2] * s3[0] + C4B_134[5] * (s1[0] * s3[2] - s1[1] * s3[4] + s1[2] * s3[3]);
-        l4_fn[2] += tmp0 * fn4_factor;
-        l4_fnp[2] += tmp0 * fnp4_factor;
-        tmp0 = C4B_134[2] * (-s1[1] * s3[5] - s1[2] * s3[6]) +
-               C4B_134[3] * (-s3[2] * s1[2] + s1[1] * s3[1]) + C4B_134[7] * s1[0] * s3[3];
-        l4_fn[3] += tmp0 * fn4_factor;
-        l4_fnp[3] += tmp0 * fnp4_factor;
-        tmp0 = C4B_134[2] * (-s1[1] * s3[6] + s1[2] * s3[5]) +
-               C4B_134[3] * (s1[1] * s3[2] + s1[2] * s3[1]) + C4B_134[7] * s1[0] * s3[4];
-        l4_fn[4] += tmp0 * fn4_factor;
-        l4_fnp[4] += tmp0 * fnp4_factor;
-        tmp0 = C4B_134[8] * s1[0] * s3[5] + C4B_134[9] * (s1[1] * s3[3] - s1[2] * s3[4]);
-        l4_fn[5] += tmp0 * fn4_factor;
-        l4_fnp[5] += tmp0 * fnp4_factor;
-        tmp0 = C4B_134[8] * s1[0] * s3[6] + C4B_134[9] * (s1[1] * s3[4] + s1[2] * s3[3]);
-        l4_fn[6] += tmp0 * fn4_factor;
-        l4_fnp[6] += tmp0 * fnp4_factor;
-        tmp0 = C4B_134[6] * (s1[1] * s3[5] - s1[2] * s3[6]);
-        l4_fn[7] += tmp0 * fn4_factor;
-        l4_fnp[7] += tmp0 * fnp4_factor;
-        tmp0 = C4B_134[6] * (s1[1] * s3[6] + s1[2] * s3[5]);
-        l4_fn[8] += tmp0 * fn4_factor;
-        l4_fnp[8] += tmp0 * fnp4_factor;
+          tmp0 = -C4B_134[0] * (s3[2] * s1[2] + s1[1] * s3[1]) + C4B_134[1] * s1[0] * s3[0];
+          l4_fn[0] += tmp0 * fn4_factor;
+          l4_fnp[0] += tmp0 * fnp4_factor;
+          tmp0 = C4B_134[4] * s1[1] * s3[0] + C4B_134[5] * (s1[0] * s3[1] - s1[1] * s3[3] - s1[2] * s3[4]);
+          l4_fn[1] += tmp0 * fn4_factor;
+          l4_fnp[1] += tmp0 * fnp4_factor;
+          tmp0 = C4B_134[4] * s1[2] * s3[0] + C4B_134[5] * (s1[0] * s3[2] - s1[1] * s3[4] + s1[2] * s3[3]);
+          l4_fn[2] += tmp0 * fn4_factor;
+          l4_fnp[2] += tmp0 * fnp4_factor;
+          tmp0 = C4B_134[2] * (-s1[1] * s3[5] - s1[2] * s3[6]) +
+                 C4B_134[3] * (-s3[2] * s1[2] + s1[1] * s3[1]) + C4B_134[7] * s1[0] * s3[3];
+          l4_fn[3] += tmp0 * fn4_factor;
+          l4_fnp[3] += tmp0 * fnp4_factor;
+          tmp0 = C4B_134[2] * (-s1[1] * s3[6] + s1[2] * s3[5]) +
+                 C4B_134[3] * (s1[1] * s3[2] + s1[2] * s3[1]) + C4B_134[7] * s1[0] * s3[4];
+          l4_fn[4] += tmp0 * fn4_factor;
+          l4_fnp[4] += tmp0 * fnp4_factor;
+          tmp0 = C4B_134[8] * s1[0] * s3[5] + C4B_134[9] * (s1[1] * s3[3] - s1[2] * s3[4]);
+          l4_fn[5] += tmp0 * fn4_factor;
+          l4_fnp[5] += tmp0 * fnp4_factor;
+          tmp0 = C4B_134[8] * s1[0] * s3[6] + C4B_134[9] * (s1[1] * s3[4] + s1[2] * s3[3]);
+          l4_fn[6] += tmp0 * fn4_factor;
+          l4_fnp[6] += tmp0 * fnp4_factor;
+          tmp0 = C4B_134[6] * (s1[1] * s3[5] - s1[2] * s3[6]);
+          l4_fn[7] += tmp0 * fn4_factor;
+          l4_fnp[7] += tmp0 * fnp4_factor;
+          tmp0 = C4B_134[6] * (s1[1] * s3[6] + s1[2] * s3[5]);
+          l4_fn[8] += tmp0 * fn4_factor;
+          l4_fnp[8] += tmp0 * fnp4_factor;
+        }
       }
     }
   }
 
-  accumulate_f12_from_contracted_l1(l1_fn, l1_fnp, r12, f12);
-  accumulate_f12_from_contracted_l2(d12, l2_fn, l2_fnp, r12, f12);
-  accumulate_f12_from_contracted_l3(d12, l3_fn, l3_fnp, r12, f12);
-  accumulate_f12_from_contracted_l4(d12, l4_fn, l4_fnp, r12, f12);
+  if (L_max >= 1) {
+    accumulate_f12_from_contracted_l1(l1_fn, l1_fnp, r12, f12);
+  }
+  if (L_max >= 2) {
+    accumulate_f12_from_contracted_l2(d12, l2_fn, l2_fnp, r12, f12);
+  }
+  if (L_max >= 3) {
+    accumulate_f12_from_contracted_l3(d12, l3_fn, l3_fnp, r12, f12);
+  }
+  if (L_max >= 4) {
+    accumulate_f12_from_contracted_l4(d12, l4_fn, l4_fnp, r12, f12);
+  }
 }
 
 void accumulate_f12_contracted_all_n(
@@ -2656,9 +2875,11 @@ void accumulate_f12_contracted_all_n(
     return;
   }
 
-  if (has_q_222 || has_q_1111) {
+  const int effective_has_q_222 = (has_q_222 && L_max >= 2) ? 1 : 0;
+  const int effective_has_q_1111 = (has_q_1111 && L_max >= 1) ? 1 : 0;
+  if (effective_has_q_222 || effective_has_q_1111) {
     accumulate_f12_q222_q1111_contracted_all_n(
-      has_q_222, has_q_1111, n_max_angular_plus_1, d12, d12inv, r12, fn, fnp,
+      effective_has_q_222, effective_has_q_1111, n_max_angular_plus_1, d12, d12inv, r12, fn, fnp,
       q222_derivatives, q1111_derivatives, f12);
   }
   accumulate_f12_extra_terms_contracted_all_n(
@@ -2681,6 +2902,420 @@ void accumulate_f12_contracted_lmax4_q222_q1111_n5(
     5, d12, r12, fn, fnp, scaled_sum_fxyz, f12);
   accumulate_f12_q222_q1111_contracted_all_n(
     1, 1, 5, d12, d12inv, r12, fn, fnp, q222_derivatives, q1111_derivatives, f12);
+}
+
+// Compute tightly-packed dE/d(sum_fxyz[n, abc]) with stride abc_count = L_max*(L_max+2),
+// folding 3-body and all enabled 4/5-body (q222, q1111, q112, q123, q233, q134) terms
+// once per center atom so the edge loop only evaluates the single unified harmonic gradient.
+void scale_sum_fxyz_total_packed(
+  const int L_max,
+  const int has_q_222,
+  const int has_q_1111,
+  const int has_q_112,
+  const int has_q_123,
+  const int has_q_233,
+  const int has_q_134,
+  const int num_L,
+  const int n_max_angular_plus_1,
+  const double* NEP_RESTRICT Fp,
+  const double* NEP_RESTRICT sum_fxyz,
+  double* NEP_RESTRICT scaled_packed)
+{
+  const int L_stop = L_max < 8 ? L_max : 8;
+  const int abc_count = L_stop * (L_stop + 2);
+  for (int n = 0; n < n_max_angular_plus_1; ++n) {
+    const double* s_row = sum_fxyz + n * NUM_OF_ABC;
+    double* dst = scaled_packed + n * abc_count;
+    for (int L = 1; L <= L_stop; ++L) {
+      const int s_index = L * L - 1;
+      const double fp = Fp[(L - 1) * n_max_angular_plus_1 + n];
+      const double fp2 = 2.0 * fp;
+      const double fp4 = 4.0 * fp;
+      dst[s_index] = s_row[s_index] * C3B[s_index] * fp2;
+      for (int n1 = 1; n1 <= L; ++n1) {
+        const int sa = s_index + 2 * n1 - 1;
+        const int sb = s_index + 2 * n1;
+        dst[sa] = s_row[sa] * C3B[sa] * fp4;
+        dst[sb] = s_row[sb] * C3B[sb] * fp4;
+      }
+    }
+
+    if (num_L <= L_max) {
+      continue;
+    }
+
+    int L_index = L_max;
+    if (has_q_222) {
+      const double fp = Fp[(L_index++) * n_max_angular_plus_1 + n];
+      if (L_stop >= 2) {
+        const double s0 = s_row[3];
+        const double s1 = s_row[4];
+        const double s2 = s_row[5];
+        const double s3 = s_row[6];
+        const double s4 = s_row[7];
+        dst[3] += (C4B[0] * 3.0 * s0 * s0 + C4B[1] * (s1 * s1 + s2 * s2) +
+                   C4B[2] * (s3 * s3 + s4 * s4)) * fp;
+        dst[4] += (C4B[1] * s0 * s1 * 2.0 - C4B[3] * s3 * s1 * 2.0 + C4B[4] * s2 * s4) * fp;
+        dst[5] += (C4B[1] * s0 * s2 * 2.0 + C4B[3] * s3 * s2 * 2.0 + C4B[4] * s1 * s4) * fp;
+        dst[6] += (C4B[2] * s0 * s3 * 2.0 + C4B[3] * (s2 * s2 - s1 * s1)) * fp;
+        dst[7] += (C4B[2] * s0 * s4 * 2.0 + C4B[4] * s1 * s2) * fp;
+      }
+    }
+
+    if (has_q_1111) {
+      const double fp = Fp[(L_index++) * n_max_angular_plus_1 + n];
+      if (L_stop >= 1) {
+        const double s0 = s_row[0];
+        const double s1 = s_row[1];
+        const double s2 = s_row[2];
+        const double s1_sq_plus_s2_sq = s1 * s1 + s2 * s2;
+        dst[0] += (C5B[0] * 4.0 * s0 * s0 * s0 + C5B[1] * s1_sq_plus_s2_sq * 2.0 * s0) * fp;
+        dst[1] += (C5B[1] * s0 * s0 * s1 * 2.0 + C5B[2] * s1_sq_plus_s2_sq * s1 * 4.0) * fp;
+        dst[2] += (C5B[1] * s0 * s0 * s2 * 2.0 + C5B[2] * s1_sq_plus_s2_sq * s2 * 4.0) * fp;
+      }
+    }
+
+    if (has_q_112) {
+      const double fp = Fp[(L_index++) * n_max_angular_plus_1 + n];
+      if (L_stop >= 2) {
+        const double s1[3] = {s_row[0], s_row[1], s_row[2]};
+        const double s2[5] = {s_row[3], s_row[4], s_row[5], s_row[6], s_row[7]};
+        dst[3] += (C4B2[0] * s1[0] * s1[0] + C4B2[2] * (s1[1] * s1[1] + s1[2] * s1[2])) * fp;
+        dst[4] += (C4B2[1] * s1[0] * s1[1]) * fp;
+        dst[5] += (C4B2[1] * s1[0] * s1[2]) * fp;
+        dst[6] += (C4B2[3] * (s1[1] * s1[1] - s1[2] * s1[2])) * fp;
+        dst[7] += (C4B2[4] * s1[1] * s1[2]) * fp;
+
+        dst[0] += (C4B2[0] * 2.0 * s1[0] * s2[0] + C4B2[1] * (s1[1] * s2[1] + s1[2] * s2[2])) * fp;
+        dst[1] += (C4B2[1] * s1[0] * s2[1] + C4B2[2] * s1[1] * s2[0] * 2.0 +
+                   C4B2[3] * s1[1] * s2[3] * 2.0 + C4B2[4] * s1[2] * s2[4]) * fp;
+        dst[2] += (C4B2[1] * s1[0] * s2[2] + C4B2[2] * s1[2] * s2[0] * 2.0 -
+                   C4B2[3] * s1[2] * s2[3] * 2.0 + C4B2[4] * s1[1] * s2[4]) * fp;
+      }
+    }
+
+    if (has_q_123 || has_q_233 || has_q_134) {
+      const double s1[3] = {s_row[0], s_row[1], s_row[2]};
+      const double s2[5] = {s_row[3], s_row[4], s_row[5], s_row[6], s_row[7]};
+      const double s3[7] = {
+        s_row[8], s_row[9], s_row[10], s_row[11], s_row[12], s_row[13], s_row[14]};
+
+      if (has_q_123) {
+        const double fp = Fp[(L_index++) * n_max_angular_plus_1 + n];
+        if (L_stop >= 3) {
+          dst[0] += (C4B_123[5] * s3[3] * s2[3] + C4B_123[5] * s3[4] * s2[4] +
+                     C4B_123[4] * s3[2] * s2[2] + C4B_123[1] * s2[0] * s3[0] +
+                     C4B_123[4] * s2[1] * s3[1]) * fp;
+          dst[1] += (-C4B_123[0] * s3[2] * s2[4] + C4B_123[6] * s3[3] * s2[1] +
+                     C4B_123[6] * s3[4] * s2[2] + C4B_123[3] * s3[5] * s2[3] +
+                     C4B_123[3] * s3[6] * s2[4] - C4B_123[2] * s2[1] * s3[0] +
+                     C4B_123[1] * s2[0] * s3[1] - C4B_123[0] * s2[3] * s3[1]) * fp;
+          dst[2] += (C4B_123[6] * s3[4] * s2[1] - C4B_123[6] * s3[3] * s2[2] +
+                     C4B_123[3] * s3[6] * s2[3] - C4B_123[3] * s3[5] * s2[4] +
+                     C4B_123[1] * s3[2] * s2[0] + C4B_123[0] * s3[2] * s2[3] -
+                     C4B_123[2] * s2[2] * s3[0] - C4B_123[0] * s2[4] * s3[1]) * fp;
+
+          dst[3] += (C4B_123[1] * (s3[2] * s1[2] + s1[0] * s3[0] + s1[1] * s3[1])) * fp;
+          dst[4] += (C4B_123[6] * s3[4] * s1[2] + C4B_123[4] * s1[0] * s3[1] +
+                     C4B_123[6] * s1[1] * s3[3] - C4B_123[2] * s1[1] * s3[0]) * fp;
+          dst[5] += (-C4B_123[6] * s3[3] * s1[2] + C4B_123[4] * s3[2] * s1[0] -
+                     C4B_123[2] * s1[2] * s3[0] + C4B_123[6] * s1[1] * s3[4]) * fp;
+          dst[6] += (C4B_123[5] * s1[0] * s3[3] + C4B_123[3] * s3[6] * s1[2] +
+                     C4B_123[0] * s3[2] * s1[2] + C4B_123[3] * s1[1] * s3[5] -
+                     C4B_123[0] * s1[1] * s3[1]) * fp;
+          dst[7] += (C4B_123[5] * s1[0] * s3[4] - C4B_123[3] * s3[5] * s1[2] -
+                     C4B_123[0] * s3[2] * s1[1] - C4B_123[0] * s1[2] * s3[1] +
+                     C4B_123[3] * s1[1] * s3[6]) * fp;
+
+          dst[8] += (C4B_123[1] * s1[0] * s2[0] - C4B_123[2] * (s1[2] * s2[2] + s1[1] * s2[1])) * fp;
+          dst[9] += (C4B_123[4] * s1[0] * s2[1] + C4B_123[1] * s1[1] * s2[0] -
+                     C4B_123[0] * (s1[2] * s2[4] + s1[1] * s2[3])) * fp;
+          dst[10] += (C4B_123[4] * s1[0] * s2[2] + C4B_123[1] * s1[2] * s2[0] +
+                      C4B_123[0] * (s1[2] * s2[3] - s1[1] * s2[4])) * fp;
+          dst[11] += (-C4B_123[6] * s1[2] * s2[2] + C4B_123[5] * s1[0] * s2[3] +
+                      C4B_123[6] * s1[1] * s2[1]) * fp;
+          dst[12] += (C4B_123[6] * (s1[2] * s2[1] + s1[1] * s2[2]) + C4B_123[5] * s1[0] * s2[4]) * fp;
+          dst[13] += (C4B_123[3] * (-s1[2] * s2[4] + s1[1] * s2[3])) * fp;
+          dst[14] += (C4B_123[3] * (s1[2] * s2[3] + s1[1] * s2[4])) * fp;
+        }
+      }
+
+      if (has_q_233) {
+        const double fp = Fp[(L_index++) * n_max_angular_plus_1 + n];
+        if (L_stop >= 3) {
+          dst[3] += (C4B_233[0] * s3[0] * s3[0] + C4B_233[1] * (s3[2] * s3[2] + s3[1] * s3[1]) -
+                     C4B_233[4] * (s3[5] * s3[5] + s3[6] * s3[6])) * fp;
+          dst[4] += (C4B_233[3] * s3[0] * s3[1] + C4B_233[8] * (s3[3] * s3[1] + s3[2] * s3[4]) +
+                     C4B_233[9] * (s3[4] * s3[6] + s3[5] * s3[3])) * fp;
+          dst[5] += (C4B_233[3] * s3[2] * s3[0] + C4B_233[8] * (s3[4] * s3[1] - s3[2] * s3[3]) +
+                     C4B_233[9] * (s3[3] * s3[6] - s3[5] * s3[4])) * fp;
+          dst[6] += (C4B_233[2] * (-s3[2] * s3[2] + s3[1] * s3[1]) -
+                     C4B_233[5] * (s3[5] * s3[1] + s3[2] * s3[6]) - C4B_233[7] * s3[3] * s3[0]) * fp;
+          dst[7] += (C4B_233[5] * (-s3[6] * s3[1] + s3[2] * s3[5]) + C4B_233[6] * s3[2] * s3[1] -
+                     C4B_233[7] * s3[4] * s3[0]) * fp;
+
+          dst[8] += (2.0 * C4B_233[0] * s2[0] * s3[0] + C4B_233[3] * (s2[1] * s3[1] + s2[2] * s3[2]) -
+                     C4B_233[7] * (s2[3] * s3[3] + s2[4] * s3[4])) * fp;
+          dst[9] += (2.0 * C4B_233[1] * s2[0] * s3[1] + 2.0 * C4B_233[2] * s2[3] * s3[1] +
+                     C4B_233[3] * s2[1] * s3[0] - C4B_233[5] * (s2[4] * s3[6] + s2[3] * s3[5]) +
+                     C4B_233[6] * s2[4] * s3[2] + C4B_233[8] * (s2[1] * s3[3] + s2[2] * s3[4])) * fp;
+          dst[10] += (2.0 * C4B_233[1] * s2[0] * s3[2] - 2.0 * C4B_233[2] * s2[3] * s3[2] +
+                      C4B_233[3] * s2[2] * s3[0] + C4B_233[5] * (-s2[3] * s3[6] + s2[4] * s3[5]) +
+                      C4B_233[6] * s2[4] * s3[1] + C4B_233[8] * (s2[1] * s3[4] - s2[2] * s3[3])) * fp;
+          dst[11] += (-C4B_233[7] * s2[3] * s3[0] + C4B_233[8] * (s2[1] * s3[1] - s2[2] * s3[2]) +
+                      C4B_233[9] * (s2[2] * s3[6] + s2[1] * s3[5])) * fp;
+          dst[12] += (-C4B_233[7] * s2[4] * s3[0] + C4B_233[8] * (s2[2] * s3[1] + s2[1] * s3[2]) +
+                      C4B_233[9] * (s2[1] * s3[6] - s2[2] * s3[5])) * fp;
+          dst[13] += (-2.0 * C4B_233[4] * s2[0] * s3[5] + C4B_233[5] * (s2[4] * s3[2] - s2[3] * s3[1]) +
+                      C4B_233[9] * (s2[1] * s3[3] - s2[2] * s3[4])) * fp;
+          dst[14] += (-2.0 * C4B_233[4] * s2[0] * s3[6] - C4B_233[5] * (s2[3] * s3[2] + s2[4] * s3[1]) +
+                      C4B_233[9] * (s2[1] * s3[4] + s2[2] * s3[3])) * fp;
+        }
+      }
+
+      if (has_q_134) {
+        const double fp = Fp[(L_index++) * n_max_angular_plus_1 + n];
+        if (L_stop >= 4) {
+          const double s4[9] = {
+            s_row[15], s_row[16], s_row[17], s_row[18], s_row[19],
+            s_row[20], s_row[21], s_row[22], s_row[23]};
+          dst[0] += (C4B_134[1] * s4[0] * s3[0] + C4B_134[5] * (s3[2] * s4[2] + s4[1] * s3[1]) +
+                     C4B_134[7] * (s3[3] * s4[3] + s3[4] * s4[4]) +
+                     C4B_134[8] * (s3[5] * s4[5] + s3[6] * s4[6])) * fp;
+          dst[1] += (-C4B_134[0] * s4[0] * s3[1] - C4B_134[2] * (s3[5] * s4[3] + s3[6] * s4[4]) +
+                     C4B_134[3] * (s3[2] * s4[4] + s4[3] * s3[1]) + C4B_134[4] * s4[1] * s3[0] -
+                     C4B_134[5] * (s3[3] * s4[1] + s3[4] * s4[2]) +
+                     C4B_134[6] * (s3[5] * s4[7] + s3[6] * s4[8]) +
+                     C4B_134[9] * (s3[3] * s4[5] + s3[4] * s4[6])) * fp;
+          dst[2] += (-C4B_134[0] * s3[2] * s4[0] + C4B_134[2] * (-s3[6] * s4[3] + s3[5] * s4[4]) +
+                     C4B_134[3] * (-s3[2] * s4[3] + s4[4] * s3[1]) + C4B_134[4] * s4[2] * s3[0] +
+                     C4B_134[5] * (-s3[4] * s4[1] + s3[3] * s4[2]) +
+                     C4B_134[6] * (-s3[6] * s4[7] + s3[5] * s4[8]) +
+                     C4B_134[9] * (-s3[4] * s4[5] + s3[3] * s4[6])) * fp;
+
+          dst[8] += (C4B_134[1] * s1[0] * s4[0] + C4B_134[4] * (s1[1] * s4[1] + s1[2] * s4[2])) * fp;
+          dst[9] += (-C4B_134[0] * s1[1] * s4[0] + C4B_134[3] * (s1[1] * s4[3] + s1[2] * s4[4]) +
+                     C4B_134[5] * s1[0] * s4[1]) * fp;
+          dst[10] += (-C4B_134[0] * s4[0] * s1[2] + C4B_134[3] * (-s4[3] * s1[2] + s1[1] * s4[4]) +
+                      C4B_134[5] * s1[0] * s4[2]) * fp;
+          dst[11] += (C4B_134[5] * (-s1[1] * s4[1] + s1[2] * s4[2]) + C4B_134[7] * s1[0] * s4[3] +
+                      C4B_134[9] * (s1[1] * s4[5] + s1[2] * s4[6])) * fp;
+          dst[12] += (-C4B_134[5] * (s1[1] * s4[2] + s1[2] * s4[1]) + C4B_134[7] * s1[0] * s4[4] +
+                      C4B_134[9] * (s1[1] * s4[6] - s1[2] * s4[5])) * fp;
+          dst[13] += (C4B_134[2] * (-s1[1] * s4[3] + s1[2] * s4[4]) +
+                      C4B_134[6] * (s1[1] * s4[7] + s1[2] * s4[8]) + C4B_134[8] * s1[0] * s4[5]) * fp;
+          dst[14] += (C4B_134[2] * (-s1[1] * s4[4] - s1[2] * s4[3]) +
+                      C4B_134[6] * (s1[1] * s4[8] - s1[2] * s4[7]) + C4B_134[8] * s1[0] * s4[6]) * fp;
+
+          dst[15] += (-C4B_134[0] * (s3[2] * s1[2] + s1[1] * s3[1]) + C4B_134[1] * s1[0] * s3[0]) * fp;
+          dst[16] += (C4B_134[4] * s1[1] * s3[0] +
+                      C4B_134[5] * (s1[0] * s3[1] - s1[1] * s3[3] - s1[2] * s3[4])) * fp;
+          dst[17] += (C4B_134[4] * s1[2] * s3[0] +
+                      C4B_134[5] * (s1[0] * s3[2] - s1[1] * s3[4] + s1[2] * s3[3])) * fp;
+          dst[18] += (C4B_134[2] * (-s1[1] * s3[5] - s1[2] * s3[6]) +
+                      C4B_134[3] * (-s3[2] * s1[2] + s1[1] * s3[1]) + C4B_134[7] * s1[0] * s3[3]) * fp;
+          dst[19] += (C4B_134[2] * (-s1[1] * s3[6] + s1[2] * s3[5]) +
+                      C4B_134[3] * (s1[1] * s3[2] + s1[2] * s3[1]) + C4B_134[7] * s1[0] * s3[4]) * fp;
+          dst[20] += (C4B_134[8] * s1[0] * s3[5] + C4B_134[9] * (s1[1] * s3[3] - s1[2] * s3[4])) * fp;
+          dst[21] += (C4B_134[8] * s1[0] * s3[6] + C4B_134[9] * (s1[1] * s3[4] + s1[2] * s3[3])) * fp;
+          dst[22] += (C4B_134[6] * (s1[1] * s3[5] - s1[2] * s3[6])) * fp;
+          dst[23] += (C4B_134[6] * (s1[1] * s3[6] + s1[2] * s3[5])) * fp;
+        }
+      }
+    }
+  }
+}
+
+template <int L>
+inline void accumulate_grad_u_one(
+  const double* NEP_RESTRICT z_pow,
+  const double* NEP_RESTRICT re,
+  const double* NEP_RESTRICT im,
+  const double* NEP_RESTRICT c_fn,
+  const double* NEP_RESTRICT c_fnp,
+  double& fr,
+  double& gux,
+  double& guy,
+  double& guz)
+{
+  constexpr int s_index = L * L - 1;
+  {
+    constexpr int n2_start = (L % 2 == 0) ? 0 : 1;
+    double z_factor = 0.0;
+    double dz_factor = 0.0;
+    for (int n2 = n2_start; n2 <= L; n2 += 2) {
+      const double coeff = z_coefficient<L>(0, n2);
+      z_factor += coeff * z_pow[n2];
+      if (n2 > 0) {
+        dz_factor += coeff * n2 * z_pow[n2 - 1];
+      }
+    }
+    fr += c_fnp[s_index] * z_factor;
+    guz += c_fn[s_index] * dz_factor;
+  }
+  for (int n1 = 1; n1 <= L; ++n1) {
+    const int n2_start = ((L + n1) % 2 == 0) ? 0 : 1;
+    double z_factor = 0.0;
+    double dz_factor = 0.0;
+    for (int n2 = n2_start; n2 <= L - n1; n2 += 2) {
+      const double coeff = z_coefficient<L>(n1, n2);
+      z_factor += coeff * z_pow[n2];
+      if (n2 > 0) {
+        dz_factor += coeff * n2 * z_pow[n2 - 1];
+      }
+    }
+    const int sa = s_index + 2 * n1 - 1;
+    const int sb = s_index + 2 * n1;
+    const double sa_fn = c_fn[sa];
+    const double sb_fn = c_fn[sb];
+    const double sa_fnp = c_fnp[sa];
+    const double sb_fnp = c_fnp[sb];
+    fr += z_factor * (sa_fnp * re[n1] + sb_fnp * im[n1]);
+    guz += dz_factor * (sa_fn * re[n1] + sb_fn * im[n1]);
+    const double m_z = static_cast<double>(n1) * z_factor;
+    gux += m_z * (sa_fn * re[n1 - 1] + sb_fn * im[n1 - 1]);
+    guy += m_z * (-sa_fn * im[n1 - 1] + sb_fn * re[n1 - 1]);
+  }
+}
+
+template <int L_MAX>
+inline void accumulate_f12_packed_one_lmax(
+  const int n_max_angular_plus_1,
+  const double d12,
+  const double rx,
+  const double ry,
+  const double rz,
+  const double* NEP_RESTRICT fn,
+  const double* NEP_RESTRICT fnp,
+  const double* NEP_RESTRICT scaled_packed,
+  double* NEP_RESTRICT f12)
+{
+  constexpr int abc_count = L_MAX * (L_MAX + 2);
+  double c_fn[abc_count] = {0.0};
+  double c_fnp[abc_count] = {0.0};
+  for (int n = 0; n < n_max_angular_plus_1; ++n) {
+    const double fn_n = fn[n];
+    const double fnp_n = fnp[n];
+    const double* row = scaled_packed + n * abc_count;
+    for (int abc = 0; abc < abc_count; ++abc) {
+      c_fn[abc] += row[abc] * fn_n;
+      c_fnp[abc] += row[abc] * fnp_n;
+    }
+  }
+
+  const double inv_d = 1.0 / d12;
+  const double x = rx * inv_d;
+  const double y = ry * inv_d;
+  const double z = rz * inv_d;
+
+  double fr = 0.0;
+  double gux = 0.0;
+  double guy = 0.0;
+  double guz = 0.0;
+
+  if constexpr (L_MAX == 4) {
+    const double x2 = x * x;
+    const double y2 = y * y;
+    const double z2 = z * z;
+    const double z3 = z2 * z;
+    const double z4 = z2 * z2;
+    const double re2 = x2 - y2;
+    const double im2 = 2.0 * x * y;
+    const double re3 = x * re2 - y * im2;
+    const double im3 = x * im2 + y * re2;
+    const double re4 = x * re3 - y * im3;
+    const double im4 = x * im3 + y * re3;
+
+    // L = 1
+    fr += c_fnp[0] * z + c_fnp[1] * x + c_fnp[2] * y;
+    gux += c_fn[1];
+    guy += c_fn[2];
+    guz += c_fn[0];
+
+    // L = 2
+    fr += c_fnp[3] * (3.0 * z2 - 1.0);
+    guz += c_fn[3] * (6.0 * z);
+    fr += z * (c_fnp[4] * x + c_fnp[5] * y);
+    guz += c_fn[4] * x + c_fn[5] * y;
+    gux += z * c_fn[4];
+    guy += z * c_fn[5];
+    fr += c_fnp[6] * re2 + c_fnp[7] * im2;
+    gux += 2.0 * (c_fn[6] * x + c_fn[7] * y);
+    guy += 2.0 * (-c_fn[6] * y + c_fn[7] * x);
+
+    // L = 3
+    fr += c_fnp[8] * (5.0 * z3 - 3.0 * z);
+    guz += c_fn[8] * (15.0 * z2 - 3.0);
+    {
+      const double zf = 5.0 * z2 - 1.0;
+      const double dzf = 10.0 * z;
+      fr += zf * (c_fnp[9] * x + c_fnp[10] * y);
+      guz += dzf * (c_fn[9] * x + c_fn[10] * y);
+      gux += zf * c_fn[9];
+      guy += zf * c_fn[10];
+    }
+    fr += z * (c_fnp[11] * re2 + c_fnp[12] * im2);
+    guz += c_fn[11] * re2 + c_fn[12] * im2;
+    gux += (2.0 * z) * (c_fn[11] * x + c_fn[12] * y);
+    guy += (2.0 * z) * (-c_fn[11] * y + c_fn[12] * x);
+    fr += c_fnp[13] * re3 + c_fnp[14] * im3;
+    gux += 3.0 * (c_fn[13] * re2 + c_fn[14] * im2);
+    guy += 3.0 * (-c_fn[13] * im2 + c_fn[14] * re2);
+
+    // L = 4
+    fr += c_fnp[15] * (35.0 * z4 - 30.0 * z2 + 3.0);
+    guz += c_fn[15] * (140.0 * z3 - 60.0 * z);
+    {
+      const double zf = 7.0 * z3 - 3.0 * z;
+      const double dzf = 21.0 * z2 - 3.0;
+      fr += zf * (c_fnp[16] * x + c_fnp[17] * y);
+      guz += dzf * (c_fn[16] * x + c_fn[17] * y);
+      gux += zf * c_fn[16];
+      guy += zf * c_fn[17];
+    }
+    {
+      const double zf = 7.0 * z2 - 1.0;
+      const double dzf = 14.0 * z;
+      fr += zf * (c_fnp[18] * re2 + c_fnp[19] * im2);
+      guz += dzf * (c_fn[18] * re2 + c_fn[19] * im2);
+      const double m_z = 2.0 * zf;
+      gux += m_z * (c_fn[18] * x + c_fn[19] * y);
+      guy += m_z * (-c_fn[18] * y + c_fn[19] * x);
+    }
+    fr += z * (c_fnp[20] * re3 + c_fnp[21] * im3);
+    guz += c_fn[20] * re3 + c_fn[21] * im3;
+    gux += (3.0 * z) * (c_fn[20] * re2 + c_fn[21] * im2);
+    guy += (3.0 * z) * (-c_fn[20] * im2 + c_fn[21] * re2);
+    fr += c_fnp[22] * re4 + c_fnp[23] * im4;
+    gux += 4.0 * (c_fn[22] * re3 + c_fn[23] * im3);
+    guy += 4.0 * (-c_fn[22] * im3 + c_fn[23] * re3);
+  } else {
+    double z_pow[L_MAX + 1];
+    double re[L_MAX + 1];
+    double im[L_MAX + 1];
+    z_pow[0] = 1.0;
+    re[0] = 1.0;
+    im[0] = 0.0;
+    for (int k = 1; k <= L_MAX; ++k) {
+      z_pow[k] = z * z_pow[k - 1];
+      re[k] = x * re[k - 1] - y * im[k - 1];
+      im[k] = x * im[k - 1] + y * re[k - 1];
+    }
+    if constexpr (L_MAX >= 1) accumulate_grad_u_one<1>(z_pow, re, im, c_fn, c_fnp, fr, gux, guy, guz);
+    if constexpr (L_MAX >= 2) accumulate_grad_u_one<2>(z_pow, re, im, c_fn, c_fnp, fr, gux, guy, guz);
+    if constexpr (L_MAX >= 3) accumulate_grad_u_one<3>(z_pow, re, im, c_fn, c_fnp, fr, gux, guy, guz);
+    if constexpr (L_MAX >= 4) accumulate_grad_u_one<4>(z_pow, re, im, c_fn, c_fnp, fr, gux, guy, guz);
+    if constexpr (L_MAX >= 5) accumulate_grad_u_one<5>(z_pow, re, im, c_fn, c_fnp, fr, gux, guy, guz);
+    if constexpr (L_MAX >= 6) accumulate_grad_u_one<6>(z_pow, re, im, c_fn, c_fnp, fr, gux, guy, guz);
+    if constexpr (L_MAX >= 7) accumulate_grad_u_one<7>(z_pow, re, im, c_fn, c_fnp, fr, gux, guy, guz);
+    if constexpr (L_MAX >= 8) accumulate_grad_u_one<8>(z_pow, re, im, c_fn, c_fnp, fr, gux, guy, guz);
+  }
+
+  const double udotg = x * gux + y * guy + z * guz;
+  const double rad = fr - udotg * inv_d;
+  f12[0] += rad * x + gux * inv_d;
+  f12[1] += rad * y + guy * inv_d;
+  f12[2] += rad * z + guz * inv_d;
 }
 
 void accumulate_f12_all_n(
@@ -2737,9 +3372,13 @@ void accumulate_f12_all_n(
   }
 
   if (!has_q_112 && !has_q_123 && !has_q_233 && !has_q_134) {
-    accumulate_f12_q222_q1111_all_n(
-      has_q_222, has_q_1111, n_max_angular_plus_1, d12, d12inv, r12, fn, fnp,
-      q222_derivatives, q1111_derivatives, f12);
+    const int effective_has_q_222 = (has_q_222 && L_max >= 2) ? 1 : 0;
+    const int effective_has_q_1111 = (has_q_1111 && L_max >= 1) ? 1 : 0;
+    if (effective_has_q_222 || effective_has_q_1111) {
+      accumulate_f12_q222_q1111_all_n(
+        effective_has_q_222, effective_has_q_1111, n_max_angular_plus_1, d12, d12inv, r12, fn, fnp,
+        q222_derivatives, q1111_derivatives, f12);
+    }
   } else {
     for (int n = 0; n < n_max_angular_plus_1; ++n) {
       accumulate_f12_extra_terms(
@@ -2775,6 +3414,108 @@ void accumulate_s_one(
       complex_product(x12, y12, real_part, imag_part);
     }
   }
+}
+
+template <int L>
+void compute_s_unit_one(
+  const double x12, const double y12, const double z12, double* NEP_RESTRICT s)
+{
+  int s_index = L * L - 1;
+  double z_pow[L + 1];
+  z_pow[0] = 1.0;
+  for (int n = 1; n <= L; ++n) {
+    z_pow[n] = z12 * z_pow[n - 1];
+  }
+  double real_part = x12;
+  double imag_part = y12;
+  for (int n1 = 0; n1 <= L; ++n1) {
+    int n2_start = (L + n1) % 2 == 0 ? 0 : 1;
+    double z_factor = 0.0;
+    for (int n2 = n2_start; n2 <= L - n1; n2 += 2) {
+      z_factor += z_coefficient<L>(n1, n2) * z_pow[n2];
+    }
+    if (n1 == 0) {
+      s[s_index++] = z_factor;
+    } else {
+      s[s_index++] = z_factor * real_part;
+      s[s_index++] = z_factor * imag_part;
+      complex_product(x12, y12, real_part, imag_part);
+    }
+  }
+}
+
+inline void compute_s_unit_lmax4(
+  const double d12, const double dx, const double dy, const double dz, double* NEP_RESTRICT s)
+{
+  const double inv_d = 1.0 / d12;
+  const double x = dx * inv_d;
+  const double y = dy * inv_d;
+  const double z = dz * inv_d;
+  const double x2 = x * x;
+  const double y2 = y * y;
+  const double z2 = z * z;
+  const double z3 = z2 * z;
+  const double z4 = z2 * z2;
+  const double real2 = x2 - y2;
+  const double imag2 = 2.0 * x * y;
+  const double real3 = x * real2 - y * imag2;
+  const double imag3 = x * imag2 + y * real2;
+  const double real4 = x * real3 - y * imag3;
+  const double imag4 = x * imag3 + y * real3;
+
+  s[0] = z;
+  s[1] = x;
+  s[2] = y;
+
+  s[3] = 3.0 * z2 - 1.0;
+  s[4] = z * x;
+  s[5] = z * y;
+  s[6] = real2;
+  s[7] = imag2;
+
+  const double l3_z0 = 5.0 * z3 - 3.0 * z;
+  const double l3_z1 = 5.0 * z2 - 1.0;
+  s[8] = l3_z0;
+  s[9] = l3_z1 * x;
+  s[10] = l3_z1 * y;
+  s[11] = z * real2;
+  s[12] = z * imag2;
+  s[13] = real3;
+  s[14] = imag3;
+
+  const double l4_z0 = 35.0 * z4 - 30.0 * z2 + 3.0;
+  const double l4_z1 = 7.0 * z3 - 3.0 * z;
+  const double l4_z2 = 7.0 * z2 - 1.0;
+  s[15] = l4_z0;
+  s[16] = l4_z1 * x;
+  s[17] = l4_z1 * y;
+  s[18] = l4_z2 * real2;
+  s[19] = l4_z2 * imag2;
+  s[20] = z * real3;
+  s[21] = z * imag3;
+  s[22] = real4;
+  s[23] = imag4;
+}
+
+inline void compute_s_unit(
+  const int L_max, const double d12, double x12, double y12, double z12, double* NEP_RESTRICT s)
+{
+  if (L_max == 4) {
+    compute_s_unit_lmax4(d12, x12, y12, z12, s);
+    return;
+  }
+  const double d12inv = 1.0 / d12;
+  x12 *= d12inv;
+  y12 *= d12inv;
+  z12 *= d12inv;
+  if (L_max >= 1) compute_s_unit_one<1>(x12, y12, z12, s);
+  if (L_max >= 2) compute_s_unit_one<2>(x12, y12, z12, s);
+  if (L_max >= 3) compute_s_unit_one<3>(x12, y12, z12, s);
+  if (L_max >= 4) compute_s_unit_one<4>(x12, y12, z12, s);
+  if (L_max >= 5) compute_s_unit_one<5>(x12, y12, z12, s);
+  if (L_max >= 6) compute_s_unit_one<6>(x12, y12, z12, s);
+  if (L_max >= 7) compute_s_unit_one<7>(x12, y12, z12, s);
+  if (L_max >= 8) compute_s_unit_one<8>(x12, y12, z12, s);
 }
 
 void accumulate_s(
@@ -3012,6 +3753,36 @@ void find_index_and_weight(
   weight_left = 1.0 - weight_right;
 }
 
+struct HermiteTableWeights {
+  double h00;
+  double h10_step;
+  double h01;
+  double h11_step;
+  double dh00_inv_step;
+  double dh10;
+  double dh01_inv_step;
+  double dh11;
+};
+
+inline HermiteTableWeights make_hermite_weights(const double t, const double step)
+{
+  const double t2 = t * t;
+  const double t3 = t2 * t;
+  const double inv_step = 1.0 / step;
+  const double c2 = 2.0 * t3 - 3.0 * t2;
+  const double c6 = (6.0 * t2 - 6.0 * t) * inv_step;
+  HermiteTableWeights w;
+  w.h00 = c2 + 1.0;
+  w.h10_step = (t3 - 2.0 * t2 + t) * step;
+  w.h01 = -c2;
+  w.h11_step = (t3 - t2) * step;
+  w.dh00_inv_step = c6;
+  w.dh10 = 3.0 * t2 - 4.0 * t + 1.0;
+  w.dh01_inv_step = -c6;
+  w.dh11 = 3.0 * t2 - 2.0 * t;
+  return w;
+}
+
 double interpolate_table_value(
   const double* value,
   const double* derivative,
@@ -3058,9 +3829,10 @@ void construct_table_radial_or_angular(
   const double* rc_pair,
   const double* rcinv_pair,
   const double* c_pair_major,
-  double* gn,
-  double* gnp)
+  double* gn_gnp)
 {
+  const std::size_t n_count = static_cast<std::size_t>(n_max + 1);
+  const std::size_t stride = 2 * n_count;
   for (int table_index = 0; table_index < table_length; ++table_index) {
     for (std::size_t slot = 0; slot < table_pair_count; ++slot) {
       const int t12 = slot_to_pair[slot];
@@ -3074,6 +3846,10 @@ void construct_table_radial_or_angular(
       find_fn_and_fnp(basis_size, rcinv, d12, fc12, fcp12, fn12, fnp12);
       const double* c_pair =
         c_pair_major + t12 * (n_max + 1) * (basis_size + 1);
+      const std::size_t base =
+        (slot * static_cast<std::size_t>(table_length) +
+         static_cast<std::size_t>(table_index)) *
+        stride;
       for (int n = 0; n <= n_max; ++n) {
         double gn12 = 0.0;
         double gnp12 = 0.0;
@@ -3082,10 +3858,8 @@ void construct_table_radial_or_angular(
           gn12 += fn12[k] * c_n[k];
           gnp12 += fnp12[k] * c_n[k];
         }
-        const std::size_t index_all =
-          (static_cast<std::size_t>(table_index) * table_pair_count + slot) * (n_max + 1) + n;
-        gn[index_all] = gn12;
-        gnp[index_all] = gnp12;
+        gn_gnp[base + n] = gn12;
+        gn_gnp[base + n_count + n] = gnp12;
       }
     }
   }
