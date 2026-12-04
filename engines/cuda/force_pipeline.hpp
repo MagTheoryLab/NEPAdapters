@@ -5,6 +5,8 @@
 #include "model_protocol.hpp"
 #include "simulation_box.hpp"
 
+#include <cuda_runtime.h>
+
 namespace nep_adapters::cuda_backend {
 
 enum class ForceNeighborTopology {
@@ -25,6 +27,7 @@ struct ForceEvaluationRequest {
   VirialOutputMode virial = VirialOutputMode::total_only;
   bool store_potential = true;
   bool spin_transfer_per_atom = false;
+  bool rebuild_type_schedule = true;
   // LAMMPS supplies an ilist of centers in device memory.
   const int* indexed_centers = nullptr;
   int indexed_center_count = 0;
@@ -59,6 +62,7 @@ void run_force_pipeline(
     const SimulationBox& box,
     const DeviceModel& model,
     DeviceWorkspace& workspace,
-    ForcePipelineTimings* timings = nullptr);
+    ForcePipelineTimings* timings = nullptr,
+    cudaStream_t stream = nullptr);
 
 }  // namespace nep_adapters::cuda_backend

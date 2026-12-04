@@ -66,7 +66,7 @@ template<bool UseRadialCache, class Layout, bool Quadratic, class Coordinates, c
 void launch(Layout layout, const cuda_backend::ModelProtocol& p, int count,
             Coordinates geometry, const cuda_backend::DeviceModelView& m,
             const cuda_backend::DeviceWorkspaceView& w, bool backward, int virial_mode,
-            bool transfer, const Real* coefficients) {
+            bool transfer, const Real* coefficients, cudaStream_t stream) {
   const int n = static_cast<int>(w.atom_capacity);
   const int plane = n*p.neighbor_capacity_radial;
   constexpr bool ghost_coordinates = std::is_same_v<Coordinates,GhostCoordinates>;
@@ -81,7 +81,11 @@ void launch(Layout layout, const cuda_backend::ModelProtocol& p, int count,
     constexpr int lanes = warp_density ? 32 : Layout::tile;
     auto* geometric = m.spin_transpose.neighbor_weights
       ? w.spin_moments + static_cast<std::size_t>(n)*layout.channels*layout.components : nullptr;
-    descriptors<warp_density,UseRadialCache><<<(count*p.spin_compress*lanes+63)/64,64>>>(
+    const std::size_t total_threads =
+        static_cast<std::size_t>(count) * static_cast<std::size_t>(p.spin_compress) *
+        static_cast<std::size_t>(lanes);
+    const int blocks = static_cast<int>((total_threads + 63) / 64);
+    descriptors<warp_density,UseRadialCache><<<blocks,64,0,stream>>>(
       layout,count,n,p.struct_descriptor_dim,p.num_types,p.n_max_angular,p.spin_basis_size,
       geometry,w.types,m.spin_dof_type_active,w.positions_soa3,w.spins_soa3,w.nn_radial,
       w.nl_radial_slot_major,nullptr,plane,m.spin_cutoff_pair,coefficients,params,
@@ -94,9 +98,13 @@ void launch(Layout layout, const cuda_backend::ModelProtocol& p, int count,
       constexpr bool fused = decltype(fuse)::value, paired = decltype(cached)::value;
       constexpr int batch = fused ? 3 : 1;
       const int batches = (p.spin_compress+batch-1)/batch;
+      const std::size_t total_threads =
+          static_cast<std::size_t>(count) * static_cast<std::size_t>(batches) *
+          static_cast<std::size_t>(Layout::tile);
+      const int blocks = static_cast<int>((total_threads + 63) / 64);
       // NVCC/MSVC can capture an enclosing constexpr as a closure member here.
       forces<Layout,true,Quadratic,fused,paired,UseRadialCache,!std::is_same_v<Coordinates,GhostCoordinates>>
-        <<<(count*batches*Layout::tile+63)/64,64>>>(
+        <<<blocks,64,0,stream>>>(
           layout,count,n,p.struct_descriptor_dim,p.num_types,p.n_max_angular,p.spin_basis_size,
           geometry,w.types,m.spin_dof_type_active,w.positions_soa3,w.spins_soa3,w.nn_radial,
           w.nl_radial_slot_major,nullptr,plane,m.spin_cutoff_pair,coefficients,params,
@@ -126,48 +134,49 @@ template<int L, int O, class Real>
 void launch_order_with_coefficients(
     const cuda_backend::ModelProtocol& p, int count, const Geometry& geometry,
     const cuda_backend::DeviceModelView& m, const cuda_backend::DeviceWorkspaceView& w,
-    bool backward, int mode, bool transfer, const Real* coefficients) {
+    bool backward, int mode, bool transfer, const Real* coefficients, cudaStream_t stream) {
   using Layout = MDPolynomialLayout<L,O>;
   const Layout layout(m.spin_layout);
   constexpr bool quadratic = md_quadratic(L,O);
   if (!w.spin_radial_cache)
-    launch<false,Layout,quadratic>(layout,p,count,geometry,m,w,backward,mode,transfer,coefficients);
+    launch<false,Layout,quadratic>(layout,p,count,geometry,m,w,backward,mode,transfer,coefficients,stream);
   // MD can use the narrower force kernel when only center virial is requested.
   else if (w.neighbor_source == 1 && (!backward || (mode < 2 && !transfer)) &&
            prefer_ghost_coordinates(m.spin_layout))
-    launch<true,Layout,quadratic>(layout,p,count,GhostCoordinates{},m,w,backward,mode,transfer,coefficients);
+    launch<true,Layout,quadratic>(layout,p,count,GhostCoordinates{},m,w,backward,mode,transfer,coefficients,stream);
   else
-    launch<true,Layout,quadratic>(layout,p,count,geometry,m,w,backward,mode,transfer,coefficients);
+    launch<true,Layout,quadratic>(layout,p,count,geometry,m,w,backward,mode,transfer,coefficients,stream);
 }
 
 template<int L, int O>
 void launch_order(const cuda_backend::ModelProtocol& p, int count, const Geometry& geometry,
                   const cuda_backend::DeviceModelView& m, const cuda_backend::DeviceWorkspaceView& w,
-                  bool backward, int mode, bool transfer) {
+                  bool backward, int mode, bool transfer, cudaStream_t stream) {
   if constexpr (md_wide(L,O,false)) {
     if (!p.spin_soc) {
       launch_order_with_coefficients<L,O>(
-        p,count,geometry,m,w,backward,mode,transfer,m.spin_radial_coefficients_wide);
+        p,count,geometry,m,w,backward,mode,transfer,m.spin_radial_coefficients_wide,stream);
       return;
     }
   }
   launch_order_with_coefficients<L,O>(
-    p,count,geometry,m,w,backward,mode,transfer,m.spin_radial_coefficients);
+    p,count,geometry,m,w,backward,mode,transfer,m.spin_radial_coefficients,stream);
 }
 
 template<int L>
 void launch_order(const cuda_backend::ModelProtocol& p, int count,
                   const cuda_backend::SimulationBox& box, const cuda_backend::DeviceModelView& m,
-                  const cuda_backend::DeviceWorkspaceView& w, bool backward, int mode, bool transfer) {
+                  const cuda_backend::DeviceWorkspaceView& w, bool backward, int mode, bool transfer,
+                  cudaStream_t stream) {
   const Geometry geometry{box, w.neighbor_source, w.atom_to_structure,
     w.boxes_row_major9, w.box_inverse_row_major9, w.pbc_flags3};
   switch (p.spin_order) {
-    case 1: launch_order<L,1>(p,count,geometry,m,w,backward,mode,transfer); break;
+    case 1: launch_order<L,1>(p,count,geometry,m,w,backward,mode,transfer,stream); break;
     case 2:
-      if constexpr (L != 2) launch_order<L,2>(p,count,geometry,m,w,backward,mode,transfer);
+      if constexpr (L != 2) launch_order<L,2>(p,count,geometry,m,w,backward,mode,transfer,stream);
       break;
-    case 3: launch_order<L,3>(p,count,geometry,m,w,backward,mode,transfer); break;
-    case 4: launch_order<L,4>(p,count,geometry,m,w,backward,mode,transfer); break;
+    case 3: launch_order<L,3>(p,count,geometry,m,w,backward,mode,transfer,stream); break;
+    case 4: launch_order<L,4>(p,count,geometry,m,w,backward,mode,transfer,stream); break;
   }
 }
 } // namespace nep_adapters::spin_density::md

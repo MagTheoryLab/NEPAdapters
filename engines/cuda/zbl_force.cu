@@ -85,7 +85,7 @@ __device__ __forceinline__ void find_f_and_fp_zbl(
   f *= fc;
 }
 
-template <bool AccumulateEnergyVirial, bool VirialToNeighbor>
+template <bool AccumulateEnergyVirial, bool VirialToNeighbor, bool FloatSink = false>
 __global__ void accumulate_zbl_forces(
     int atom_count,
     int atom_stride,
@@ -99,7 +99,9 @@ __global__ void accumulate_zbl_forces(
     const int* __restrict__ nl_radial,
     double* __restrict__ potential,
     double* __restrict__ force_soa3,
-    double* __restrict__ virial_soa9) {
+    double* __restrict__ virial_soa9,
+    float* __restrict__ per_atom_virial_float_soa9,
+    int accumulate_virial) {
   const int atom = blockIdx.x * blockDim.x + threadIdx.x;
   if (atom >= atom_count) {
     return;
@@ -173,42 +175,71 @@ __global__ void accumulate_zbl_forces(
     s_fy += 2.0f * f12y;
     s_fz += 2.0f * f12z;
     if constexpr (AccumulateEnergyVirial) {
-      if constexpr (VirialToNeighbor) {
-        atomicAdd(&virial_soa9[neighbor], -static_cast<double>(x12 * f12x));
-        atomicAdd(
-            &virial_soa9[atom_stride + neighbor],
-            -static_cast<double>(y12 * f12y));
-        atomicAdd(
-            &virial_soa9[2 * atom_stride + neighbor],
-            -static_cast<double>(z12 * f12z));
-        atomicAdd(
-            &virial_soa9[3 * atom_stride + neighbor],
-            -static_cast<double>(x12 * f12y));
-        atomicAdd(
-            &virial_soa9[4 * atom_stride + neighbor],
-            -static_cast<double>(x12 * f12z));
-        atomicAdd(
-            &virial_soa9[5 * atom_stride + neighbor],
-            -static_cast<double>(y12 * f12z));
-        atomicAdd(
-            &virial_soa9[6 * atom_stride + neighbor],
-            -static_cast<double>(y12 * f12x));
-        atomicAdd(
-            &virial_soa9[7 * atom_stride + neighbor],
-            -static_cast<double>(z12 * f12x));
-        atomicAdd(
-            &virial_soa9[8 * atom_stride + neighbor],
-            -static_cast<double>(z12 * f12y));
-      } else {
-        s_sxx -= x12 * f12x;
-        s_sxy -= x12 * f12y;
-        s_sxz -= x12 * f12z;
-        s_syx -= y12 * f12x;
-        s_syy -= y12 * f12y;
-        s_syz -= y12 * f12z;
-        s_szx -= z12 * f12x;
-        s_szy -= z12 * f12y;
-        s_szz -= z12 * f12z;
+      if (accumulate_virial != 0) {
+        if constexpr (FloatSink) {
+          atomicAdd(&per_atom_virial_float_soa9[neighbor], -(x12 * f12x));
+          atomicAdd(
+              &per_atom_virial_float_soa9[atom_stride + neighbor],
+              -(y12 * f12y));
+          atomicAdd(
+              &per_atom_virial_float_soa9[2 * atom_stride + neighbor],
+              -(z12 * f12z));
+          atomicAdd(
+              &per_atom_virial_float_soa9[3 * atom_stride + neighbor],
+              -(x12 * f12y));
+          atomicAdd(
+              &per_atom_virial_float_soa9[4 * atom_stride + neighbor],
+              -(x12 * f12z));
+          atomicAdd(
+              &per_atom_virial_float_soa9[5 * atom_stride + neighbor],
+              -(y12 * f12z));
+          atomicAdd(
+              &per_atom_virial_float_soa9[6 * atom_stride + neighbor],
+              -(y12 * f12x));
+          atomicAdd(
+              &per_atom_virial_float_soa9[7 * atom_stride + neighbor],
+              -(z12 * f12x));
+          atomicAdd(
+              &per_atom_virial_float_soa9[8 * atom_stride + neighbor],
+              -(z12 * f12y));
+        }
+        if constexpr (VirialToNeighbor) {
+          atomicAdd(&virial_soa9[neighbor], -static_cast<double>(x12 * f12x));
+          atomicAdd(
+              &virial_soa9[atom_stride + neighbor],
+              -static_cast<double>(y12 * f12y));
+          atomicAdd(
+              &virial_soa9[2 * atom_stride + neighbor],
+              -static_cast<double>(z12 * f12z));
+          atomicAdd(
+              &virial_soa9[3 * atom_stride + neighbor],
+              -static_cast<double>(x12 * f12y));
+          atomicAdd(
+              &virial_soa9[4 * atom_stride + neighbor],
+              -static_cast<double>(x12 * f12z));
+          atomicAdd(
+              &virial_soa9[5 * atom_stride + neighbor],
+              -static_cast<double>(y12 * f12z));
+          atomicAdd(
+              &virial_soa9[6 * atom_stride + neighbor],
+              -static_cast<double>(y12 * f12x));
+          atomicAdd(
+              &virial_soa9[7 * atom_stride + neighbor],
+              -static_cast<double>(z12 * f12x));
+          atomicAdd(
+              &virial_soa9[8 * atom_stride + neighbor],
+              -static_cast<double>(z12 * f12y));
+        } else {
+          s_sxx -= x12 * f12x;
+          s_sxy -= x12 * f12y;
+          s_sxz -= x12 * f12z;
+          s_syx -= y12 * f12x;
+          s_syy -= y12 * f12y;
+          s_syz -= y12 * f12z;
+          s_szx -= z12 * f12x;
+          s_szy -= z12 * f12y;
+          s_szz -= z12 * f12z;
+        }
       }
       s_pe += 0.5f * f;
     }
@@ -220,15 +251,17 @@ __global__ void accumulate_zbl_forces(
   if constexpr (AccumulateEnergyVirial) {
     potential[atom] += static_cast<double>(s_pe);
     if constexpr (!VirialToNeighbor) {
-      virial_soa9[atom] += static_cast<double>(s_sxx);
-      virial_soa9[atom_stride + atom] += static_cast<double>(s_syy);
-      virial_soa9[2 * atom_stride + atom] += static_cast<double>(s_szz);
-      virial_soa9[3 * atom_stride + atom] += static_cast<double>(s_sxy);
-      virial_soa9[4 * atom_stride + atom] += static_cast<double>(s_sxz);
-      virial_soa9[5 * atom_stride + atom] += static_cast<double>(s_syz);
-      virial_soa9[6 * atom_stride + atom] += static_cast<double>(s_syx);
-      virial_soa9[7 * atom_stride + atom] += static_cast<double>(s_szx);
-      virial_soa9[8 * atom_stride + atom] += static_cast<double>(s_szy);
+      if (accumulate_virial != 0) {
+        virial_soa9[atom] += static_cast<double>(s_sxx);
+        virial_soa9[atom_stride + atom] += static_cast<double>(s_syy);
+        virial_soa9[2 * atom_stride + atom] += static_cast<double>(s_szz);
+        virial_soa9[3 * atom_stride + atom] += static_cast<double>(s_sxy);
+        virial_soa9[4 * atom_stride + atom] += static_cast<double>(s_sxz);
+        virial_soa9[5 * atom_stride + atom] += static_cast<double>(s_syz);
+        virial_soa9[6 * atom_stride + atom] += static_cast<double>(s_syx);
+        virial_soa9[7 * atom_stride + atom] += static_cast<double>(s_szx);
+        virial_soa9[8 * atom_stride + atom] += static_cast<double>(s_szy);
+      }
     }
   }
 }
@@ -394,12 +427,14 @@ void accumulate_zbl_forces_on_device(
     const DeviceModel& model,
     DeviceWorkspace& workspace,
     bool accumulate_energy_virial,
-    VirialTarget virial_target) {
-  require(
-      virial_target != VirialTarget::center_and_neighbor_float_sink,
-      "ZBL forces do not support the float virial sink");
+    VirialTarget virial_target,
+    cudaStream_t stream) {
   const bool virial_to_neighbor =
       virial_target == VirialTarget::neighbor_atom;
+  const bool use_float_sink =
+      virial_target == VirialTarget::center_and_neighbor_float_sink;
+  const bool accumulate_virial =
+      accumulate_energy_virial && virial_target != VirialTarget::none;
   require(atom_count >= 0, "atom_count must be non-negative");
   require(protocol.has_zbl, "ZBL force kernel requires a ZBL model");
 
@@ -426,16 +461,27 @@ void accumulate_zbl_forces_on_device(
   require(view.potential != nullptr, "workspace missing potential output");
   require(view.force_soa3 != nullptr, "workspace missing force output");
   require(view.virial_soa9 != nullptr, "workspace missing virial output");
+  if (accumulate_virial && use_float_sink) {
+    require(
+        view.per_atom_virial_float_soa9 != nullptr,
+        "workspace missing per-atom virial float sink");
+  }
 
   const int threads = 128;
   const int blocks = (atom_count + threads - 1) / threads;
   if (blocks > 0) {
-    const auto launch = [&](auto accumulate_tag, auto virial_to_neighbor_tag) {
+    const auto launch = [&](auto accumulate_tag,
+                            auto virial_to_neighbor_tag,
+                            auto float_sink_tag) {
       constexpr bool kAccumulateEnergyVirial = decltype(accumulate_tag)::value;
       constexpr bool kVirialToNeighbor =
           decltype(virial_to_neighbor_tag)::value;
-      accumulate_zbl_forces<kAccumulateEnergyVirial, kVirialToNeighbor>
-          <<<blocks, threads>>>(
+      constexpr bool kFloatSink = decltype(float_sink_tag)::value;
+      accumulate_zbl_forces<
+          kAccumulateEnergyVirial,
+          kVirialToNeighbor,
+          kFloatSink>
+          <<<blocks, threads, 0, stream>>>(
           atom_count,
           static_cast<int>(view.atom_capacity),
           protocol.num_types,
@@ -448,16 +494,20 @@ void accumulate_zbl_forces_on_device(
           view.nl_radial_slot_major,
           view.potential,
           view.force_soa3,
-          view.virial_soa9);
+          view.virial_soa9,
+          kFloatSink ? view.per_atom_virial_float_soa9 : nullptr,
+          accumulate_virial ? 1 : 0);
     };
     if (accumulate_energy_virial) {
-      if (virial_to_neighbor) {
-        launch(std::true_type{}, std::true_type{});
+      if (use_float_sink) {
+        launch(std::true_type{}, std::false_type{}, std::true_type{});
+      } else if (virial_to_neighbor) {
+        launch(std::true_type{}, std::true_type{}, std::false_type{});
       } else {
-        launch(std::true_type{}, std::false_type{});
+        launch(std::true_type{}, std::false_type{}, std::false_type{});
       }
     } else {
-      launch(std::false_type{}, std::false_type{});
+      launch(std::false_type{}, std::false_type{}, std::false_type{});
     }
   }
   check_cuda(cudaGetLastError(), "accumulate ZBL forces kernel launch failed");

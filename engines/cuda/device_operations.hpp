@@ -7,6 +7,8 @@
 
 #include "nep_adapters/api.h"
 
+#include <cuda_runtime.h>
+
 #include <stdexcept>
 
 namespace nep_adapters::cuda_backend {
@@ -235,12 +237,56 @@ void stage_lammps_external_neighbors_on_device(
     const ModelProtocol& protocol,
     DeviceWorkspace& workspace);
 
+struct LammpsDeviceNeighborCache {
+  uint64_t build_id = 0;
+  int nlocal = 0;
+  int nall = 0;
+  int inum = 0;
+  int max_neighbors = 0;
+  int neighbor_rows = 0;
+  int numneigh_length = 0;
+  int neighbor_atom_stride = 0;
+  int neighbor_slot_stride = 0;
+  int type_map_length = 0;
+  const int* ilist = nullptr;
+  const int* numneigh = nullptr;
+  const int* neighbors = nullptr;
+  const int* types = nullptr;
+  const int* type_map = nullptr;
+  std::size_t workspace_atom_capacity = 0;
+  bool valid = false;
+
+  int* cand_counts = nullptr;
+  int* cand_slot_major = nullptr;
+  int* max_cand_device = nullptr;
+  int* host_overflow_pinned = nullptr;
+  cudaEvent_t type_check_event = nullptr;
+  std::size_t atom_capacity = 0;
+  int cand_capacity = 0;
+  int cached_max_cand = 0;
+
+  LammpsDeviceNeighborCache() = default;
+  ~LammpsDeviceNeighborCache();
+  LammpsDeviceNeighborCache(const LammpsDeviceNeighborCache&) = delete;
+  LammpsDeviceNeighborCache& operator=(const LammpsDeviceNeighborCache&) = delete;
+
+  void reset();
+  void release();
+  void ensure_capacity(
+      std::size_t required_atoms,
+      int required_cand,
+      cudaStream_t stream = nullptr);
+};
+
 void stage_lammps_device_neighbors_on_device(
     const NepaLammpsDeviceNeighborInput& input,
     const ModelProtocol& protocol,
     DeviceWorkspace& workspace,
     bool check_overflow = true,
-    const int* spin_type_active = nullptr);
+    const int* spin_type_active = nullptr,
+    cudaStream_t stream = nullptr,
+    LammpsDeviceNeighborCache* cache = nullptr,
+    uint64_t neighbor_build_id = 0);
 
 // Counts are complete even when the slot arrays could only hold a prefix.
 // Callers must rebuild with a larger workspace before consuming the lists.
@@ -275,7 +321,8 @@ void write_lammps_device_outputs(
     const NepaLammpsDeviceNeighborInput& input,
     const NepaLammpsDeviceNeighborResult& result,
     DeviceWorkspace& workspace,
-    const int* spin_dof_type_active);
+    const int* spin_dof_type_active,
+    cudaStream_t stream = nullptr);
 
 enum class DescriptorCoreTopology {
   single_box,
@@ -290,18 +337,22 @@ void build_descriptor_core_from_positions_on_device(
     const SimulationBox& box,
     const DeviceModel& model,
     DeviceWorkspace& workspace,
-    DescriptorCoreTopology topology);
+    DescriptorCoreTopology topology,
+    cudaStream_t stream = nullptr);
 
 void evaluate_ann_energy_on_device(
     const ModelProtocol& protocol,
     int atom_count,
     const DeviceModel& model,
-    DeviceWorkspace& workspace);
+    DeviceWorkspace& workspace,
+    cudaStream_t stream = nullptr,
+    bool rebuild_type_schedule = true);
 
 void build_atom_type_schedule_on_device(
     const ModelProtocol& protocol,
     int atom_count,
-    DeviceWorkspace& workspace);
+    DeviceWorkspace& workspace,
+    cudaStream_t stream = nullptr);
 
 void evaluate_qnep_ann_on_device(
     const ModelProtocol& protocol,
@@ -350,7 +401,9 @@ void accumulate_lammps_radial_forces_on_device(
     DeviceWorkspace& workspace,
     VirialTarget virial_target,
     bool accumulate_zbl_energy,
-    bool defer_to_spin = false);
+    bool defer_to_spin = false,
+    bool clear_outputs = true,
+    cudaStream_t stream = nullptr);
 
 void accumulate_radial_and_zbl_forces_on_device(
     const ModelProtocol& protocol,
@@ -371,7 +424,8 @@ void accumulate_l2_angular_forces_on_device(
     int atom_count,
     const DeviceModel& model,
     DeviceWorkspace& workspace,
-    VirialTarget virial_target = VirialTarget::center_atom);
+    VirialTarget virial_target = VirialTarget::center_atom,
+    cudaStream_t stream = nullptr);
 
 void accumulate_l2_angular_forces_batched(
     const ModelProtocol& protocol,
@@ -387,7 +441,8 @@ void accumulate_zbl_forces_on_device(
     const DeviceModel& model,
     DeviceWorkspace& workspace,
     bool accumulate_energy_virial = true,
-    VirialTarget virial_target = VirialTarget::center_atom);
+    VirialTarget virial_target = VirialTarget::center_atom,
+    cudaStream_t stream = nullptr);
 
 void accumulate_zbl_forces_batched(
     const ModelProtocol& protocol,
@@ -398,7 +453,8 @@ void accumulate_zbl_forces_batched(
 
 void prepare_lammps_per_atom_virial_sink(
     int atom_count,
-    DeviceWorkspace& workspace);
+    DeviceWorkspace& workspace,
+    cudaStream_t stream = nullptr);
 
 void apply_qnep_charge_terms_on_device(
     const ModelProtocol& protocol,
@@ -413,12 +469,14 @@ void build_spin_descriptors_on_device(
     int atom_count,
     const SimulationBox& box,
     const DeviceModel& model,
-    DeviceWorkspace& workspace);
+    DeviceWorkspace& workspace,
+    cudaStream_t stream = nullptr);
 
 void accumulate_spin_wall_on_device(
     int atom_count, int num_types, const int* centers, int center_count,
     const detail::SpinWall* walls,
-    const DeviceWorkspaceView& workspace, bool store_potential);
+    const DeviceWorkspaceView& workspace, bool store_potential,
+    cudaStream_t stream = nullptr);
 
 struct SpinForceTimings {
   float onsite_ms = 0.0f;
@@ -437,6 +495,7 @@ void accumulate_spin_forces_on_device(
     VirialTarget virial_target,
     bool accumulate_spin_transfer,
     bool fuse_structural_radial = false,
-    SpinForceTimings* timings = nullptr);
+    SpinForceTimings* timings = nullptr,
+    cudaStream_t stream = nullptr);
 
 }  // namespace nep_adapters::cuda_backend

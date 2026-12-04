@@ -45,20 +45,20 @@ void add_spin_arrays(WorkspacePlan& plan, const ModelProtocol& protocol) {
   add_array(plan, "mforce_soa3", ScalarType::float64, plan.atom_capacity * 3);
   const auto layout = make_spin_density_layout(protocol);
   using namespace spin_density;
-  const bool quadratic_l2 = layout.lmax == 2 && layout.order == 2;
   if (protocol.spin_cutoff_radial < protocol.cutoff_radial) {
     add_array(plan,"spin_nn",ScalarType::int32,plan.atom_capacity);
     add_array(plan,"spin_nl",ScalarType::int32,plan.atom_capacity*protocol.neighbor_capacity_radial);
   }
-  const bool cache_geometry = md_paired(layout,protocol.spin_soc) || (quadratic_l2 && protocol.spin_soc);
-  const int geometric_components = cache_geometry ? (layout.lmax+1)*(layout.lmax+1) : 0;
+  // Compiled 3-channel L=2 S=2 MD layouts retain 9 geometric moments for
+  // center-spin pullback; other L>=1 layouts store descriptor moments only.
+  const int geometric_components =
+      (layout.lmax == 2 && layout.order == 2 && layout.channels == 3) ? 9 : 0;
   add_array(plan, "spin_moments", ScalarType::float32,
     plan.atom_capacity * static_cast<std::size_t>(
       layout.channels * (layout.components + geometric_components)));
-  // Required workspace comes first so it can still fit when the cache cannot.
-  if (!quadratic_l2) {
-    const bool wide = md_wide(layout.lmax,layout.order,protocol.spin_soc);
-    add_array(plan, "spin_radial_cache", wide ? ScalarType::float64 : ScalarType::float32,
+  // Only L=0 uses spin_md_l0's optional radial edge cache.
+  if (layout.lmax == 0) {
+    add_array(plan, "spin_radial_cache", ScalarType::float32,
       plan.atom_capacity * md_radial_slots(layout.lmax,layout.order,protocol.neighbor_capacity_radial)
         * layout.channels * 2);
   }

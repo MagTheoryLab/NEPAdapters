@@ -4,6 +4,7 @@
 
 #include "pair.h"
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -51,7 +52,13 @@ class PairNEPAdaptersCommon : public Pair {
 
   std::vector<int> sanitized_numneigh_;
   std::vector<int*> sanitized_firstneigh_;
-  std::vector<std::vector<int>> sanitized_neighbors_;
+  std::vector<int> sanitized_neighbors_flat_;
+  std::int64_t sanitized_neighbor_ncalls_ = -1;
+  std::int64_t sanitized_neighbor_lastcall_ = -1;
+  const void* sanitized_neighbor_list_ = nullptr;
+  int sanitized_neighbor_inum_ = -1;
+  int sanitized_neighbor_nlocal_ = -1;
+  int sanitized_neighbor_nall_ = -1;
   std::vector<double> potential_;
   std::vector<double> virials_per_atom_;
   std::vector<double*> virial_rows_;

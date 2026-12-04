@@ -3,8 +3,11 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace nep_adapters::cuda_backend {
 namespace {
@@ -22,8 +25,33 @@ constexpr unsigned kFullWarpMask = 0xffffffffu;
 
 void check_cuda(cudaError_t status, const char* message) {
   if (status != cudaSuccess) {
+    (void)cudaGetLastError();
     throw std::runtime_error(
         std::string(message) + ": " + cudaGetErrorString(status));
+  }
+}
+
+void configure_ann_dynamic_shared_memory(
+    int device,
+    const void* kernel,
+    std::size_t shared_bytes,
+    const char* action) {
+  if (shared_bytes <= kDefaultDynamicSharedMemoryBytes) {
+    return;
+  }
+  static std::mutex attr_mutex;
+  static std::map<std::pair<int, const void*>, std::size_t> configured;
+  std::lock_guard<std::mutex> lock(attr_mutex);
+  const auto key = std::make_pair(device, kernel);
+  auto& high_water = configured[key];
+  if (shared_bytes > high_water) {
+    check_cuda(
+        cudaFuncSetAttribute(
+            kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(shared_bytes)),
+        action);
+    high_water = shared_bytes;
   }
 }
 
@@ -101,6 +129,7 @@ __global__ void build_local_type_schedule(
   }
 }
 
+template <bool HasSecondHidden>
 __global__ void evaluate_ann_energy_scheduled_subwarp(
     int atom_count,
     int atom_stride,
@@ -194,28 +223,59 @@ __global__ void evaluate_ann_energy_scheduled_subwarp(
   const float* b1 = ann_type_major + num_types * type_block_size;
 
   float energy = 0.0f;
-  for (int neuron = 0; neuron < hidden_neurons; ++neuron) {
-    float partial = 0.0f;
+  if constexpr (!HasSecondHidden) {
     if (type_is_valid) {
-      for (int descriptor = sublane;
-           descriptor < descriptor_dim;
-           descriptor += kAnnThreadsPerAtom) {
-        partial += w0[neuron * descriptor_dim + descriptor] *
-            descriptor_shared[
-                descriptor * kAnnAtomsPerWarp + atom_in_warp];
+      for (int neuron = sublane; neuron < hidden_neurons;
+           neuron += kAnnThreadsPerAtom) {
+        const float* w0_row = w0 + neuron * descriptor_dim;
+        float dot = 0.0f;
+        int descriptor = 0;
+        for (; descriptor + 3 < descriptor_dim; descriptor += 4) {
+          dot +=
+              w0_row[descriptor] *
+                  descriptor_shared[descriptor * kAnnAtomsPerWarp + atom_in_warp] +
+              w0_row[descriptor + 1] *
+                  descriptor_shared[(descriptor + 1) * kAnnAtomsPerWarp + atom_in_warp] +
+              w0_row[descriptor + 2] *
+                  descriptor_shared[(descriptor + 2) * kAnnAtomsPerWarp + atom_in_warp] +
+              w0_row[descriptor + 3] *
+                  descriptor_shared[(descriptor + 3) * kAnnAtomsPerWarp + atom_in_warp];
+        }
+        for (; descriptor < descriptor_dim; ++descriptor) {
+          dot += w0_row[descriptor] *
+              descriptor_shared[descriptor * kAnnAtomsPerWarp + atom_in_warp];
+        }
+        const float value = tanhf(dot - b0[neuron]);
+        const float w1_n = w1[neuron];
+        energy += w1_n * value;
+        hidden_delta_shared[neuron * kAnnAtomsPerWarp + atom_in_warp] =
+            w1_n * (1.0f - value * value);
       }
     }
-    const float dot = ann_subwarp_sum(partial);
-    if (sublane == 0 && type_is_valid) {
-      const float value = tanhf(dot - b0[neuron]);
-      hidden_delta_shared[
-          neuron * kAnnAtomsPerWarp + atom_in_warp] = value;
+    energy = ann_subwarp_sum(energy);
+    __syncwarp();
+  } else {
+    for (int neuron = 0; neuron < hidden_neurons; ++neuron) {
+      float partial = 0.0f;
+      if (type_is_valid) {
+        for (int descriptor = sublane;
+             descriptor < descriptor_dim;
+             descriptor += kAnnThreadsPerAtom) {
+          partial += w0[neuron * descriptor_dim + descriptor] *
+              descriptor_shared[
+                  descriptor * kAnnAtomsPerWarp + atom_in_warp];
+        }
+      }
+      const float dot = ann_subwarp_sum(partial);
+      if (sublane == 0 && type_is_valid) {
+        const float value = tanhf(dot - b0[neuron]);
+        hidden_delta_shared[
+            neuron * kAnnAtomsPerWarp + atom_in_warp] = value;
+      }
     }
-  }
-  __syncwarp();
+    __syncwarp();
 
-  if (sublane == 0 && type_is_valid) {
-    if (hidden_neurons2 > 0) {
+    if (sublane == 0 && type_is_valid) {
       float y2[120];
       for (int neuron2 = 0; neuron2 < hidden_neurons2; ++neuron2) {
         float dot = 0.0f;
@@ -239,25 +299,28 @@ __global__ void evaluate_ann_energy_scheduled_subwarp(
             neuron1 * kAnnAtomsPerWarp + atom_in_warp] =
             pull * (1.0f - value * value);
       }
-    } else {
-      for (int neuron = 0; neuron < hidden_neurons; ++neuron) {
-        const float value = hidden_delta_shared[
-            neuron * kAnnAtomsPerWarp + atom_in_warp];
-        energy += w1[neuron] * value;
-        hidden_delta_shared[
-            neuron * kAnnAtomsPerWarp + atom_in_warp] =
-            w1[neuron] * (1.0f - value * value);
-      }
     }
+    __syncwarp();
   }
-  __syncwarp();
 
   if (type_is_valid) {
     for (int descriptor = sublane;
          descriptor < descriptor_dim;
          descriptor += kAnnThreadsPerAtom) {
       float derivative = 0.0f;
-      for (int neuron = 0; neuron < hidden_neurons; ++neuron) {
+      int neuron = 0;
+      for (; neuron + 3 < hidden_neurons; neuron += 4) {
+        derivative +=
+            hidden_delta_shared[neuron * kAnnAtomsPerWarp + atom_in_warp] *
+                w0[neuron * descriptor_dim + descriptor] +
+            hidden_delta_shared[(neuron + 1) * kAnnAtomsPerWarp + atom_in_warp] *
+                w0[(neuron + 1) * descriptor_dim + descriptor] +
+            hidden_delta_shared[(neuron + 2) * kAnnAtomsPerWarp + atom_in_warp] *
+                w0[(neuron + 2) * descriptor_dim + descriptor] +
+            hidden_delta_shared[(neuron + 3) * kAnnAtomsPerWarp + atom_in_warp] *
+                w0[(neuron + 3) * descriptor_dim + descriptor];
+      }
+      for (; neuron < hidden_neurons; ++neuron) {
         derivative += hidden_delta_shared[
             neuron * kAnnAtomsPerWarp + atom_in_warp] *
             w0[neuron * descriptor_dim + descriptor];
@@ -379,7 +442,8 @@ __global__ void add_charge_chain_to_fp(
 void build_atom_type_schedule_on_device(
     const ModelProtocol& protocol,
     int atom_count,
-    DeviceWorkspace& workspace) {
+    DeviceWorkspace& workspace,
+    cudaStream_t stream) {
   require(atom_count >= 0, "atom_count must be non-negative");
   require(protocol.num_types > 0, "num_types must be positive");
   if (protocol.num_types == 1 || atom_count == 0) {
@@ -411,15 +475,14 @@ void build_atom_type_schedule_on_device(
         static_cast<std::size_t>(properties.sharedMemPerBlockOptin));
     require(shared_bytes <= shared_limit,
             "local type grouping exceeds CUDA shared-memory capacity");
-    check_cuda(
-        cudaFuncSetAttribute(
-            build_local_type_schedule,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(shared_bytes)),
+    configure_ann_dynamic_shared_memory(
+        device,
+        reinterpret_cast<const void*>(build_local_type_schedule),
+        shared_bytes,
         "configure local type-group shared memory");
   }
   build_local_type_schedule<<<
-      blocks, kAnnScheduleThreads, shared_bytes>>>(
+      blocks, kAnnScheduleThreads, shared_bytes, stream>>>(
       atom_count,
       protocol.num_types,
       view.types,
@@ -432,7 +495,9 @@ void evaluate_ann_energy_on_device(
     const ModelProtocol& protocol,
     int atom_count,
     const DeviceModel& model,
-    DeviceWorkspace& workspace) {
+    DeviceWorkspace& workspace,
+    cudaStream_t stream,
+    bool rebuild_type_schedule) {
   require(atom_count >= 0, "atom_count must be non-negative");
   require(protocol.version == 4 || protocol.version == 5,
           "ANN energy kernel supports NEP4/NEP5");
@@ -441,8 +506,8 @@ void evaluate_ann_energy_on_device(
   require(protocol.hidden_neurons > 0, "hidden_neurons must be positive");
 
   const bool uses_type_schedule = protocol.num_types > 1;
-  if (uses_type_schedule) {
-    build_atom_type_schedule_on_device(protocol, atom_count, workspace);
+  if (uses_type_schedule && rebuild_type_schedule) {
+    build_atom_type_schedule_on_device(protocol, atom_count, workspace, stream);
   }
 
   const DeviceModelView model_view = model.view();
@@ -491,34 +556,59 @@ void evaluate_ann_energy_on_device(
     }
     require(shared_bytes <= shared_limit,
             "scheduled ANN subwarp state exceeds CUDA shared-memory capacity");
-    check_cuda(
-        cudaFuncSetAttribute(
-            evaluate_ann_energy_scheduled_subwarp,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(shared_bytes)),
-        "configure scheduled ANN shared memory");
+    if (shared_bytes > kDefaultDynamicSharedMemoryBytes) {
+      const void* kernel = protocol.hidden_neurons2 > 0
+          ? reinterpret_cast<const void*>(evaluate_ann_energy_scheduled_subwarp<true>)
+          : reinterpret_cast<const void*>(evaluate_ann_energy_scheduled_subwarp<false>);
+      configure_ann_dynamic_shared_memory(
+          device,
+          kernel,
+          shared_bytes,
+          "configure scheduled ANN shared memory");
+    }
   }
   const int threads = warps_per_block * kWarpSize;
   const int atoms_per_block = warps_per_block * kAnnAtomsPerWarp;
   const int blocks =
       (atom_count + atoms_per_block - 1) / atoms_per_block;
   if (blocks > 0) {
-    evaluate_ann_energy_scheduled_subwarp<<<blocks, threads, shared_bytes>>>(
-        atom_count,
-        static_cast<int>(workspace_view.atom_capacity),
-        protocol.version,
-        protocol.descriptor_dim,
-        protocol.hidden_neurons,
-        protocol.hidden_neurons2,
-        protocol.num_types,
-        workspace_view.types,
-        workspace_view.type_scheduled_atoms,
-        workspace_view.type_schedule_active_type_counts,
-        workspace_view.descriptors,
-        model_view.ann_type_major_qscaled,
-        model_view.spin_baseline,
-        workspace_view.potential,
-        workspace_view.fp);
+    if (protocol.hidden_neurons2 > 0) {
+      evaluate_ann_energy_scheduled_subwarp<true>
+          <<<blocks, threads, shared_bytes, stream>>>(
+          atom_count,
+          static_cast<int>(workspace_view.atom_capacity),
+          protocol.version,
+          protocol.descriptor_dim,
+          protocol.hidden_neurons,
+          protocol.hidden_neurons2,
+          protocol.num_types,
+          workspace_view.types,
+          workspace_view.type_scheduled_atoms,
+          workspace_view.type_schedule_active_type_counts,
+          workspace_view.descriptors,
+          model_view.ann_type_major_qscaled,
+          model_view.spin_baseline,
+          workspace_view.potential,
+          workspace_view.fp);
+    } else {
+      evaluate_ann_energy_scheduled_subwarp<false>
+          <<<blocks, threads, shared_bytes, stream>>>(
+          atom_count,
+          static_cast<int>(workspace_view.atom_capacity),
+          protocol.version,
+          protocol.descriptor_dim,
+          protocol.hidden_neurons,
+          protocol.hidden_neurons2,
+          protocol.num_types,
+          workspace_view.types,
+          workspace_view.type_scheduled_atoms,
+          workspace_view.type_schedule_active_type_counts,
+          workspace_view.descriptors,
+          model_view.ann_type_major_qscaled,
+          model_view.spin_baseline,
+          workspace_view.potential,
+          workspace_view.fp);
+    }
   }
   check_cuda(cudaGetLastError(), "evaluate ANN energy kernel launch failed");
 }
