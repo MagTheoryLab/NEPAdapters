@@ -239,15 +239,10 @@ __device__ inline void radial(Layout v, int slot, int plane, int c, int channels
   } else {
     float fn[17], fnp[17];
     radial_basis(basis, inverse, distance, fc, fcp, fn, fnp);
-    for (int a = 0; a <= na; ++a) {
-      float value = 0, grad = 0;
-      for (int k = 0; k <= basis; ++k) {
-        const float coefficient = angular[(pair*(na+1)+a)*(basis+1)+k];
-        value += fn[k]*coefficient;
-        if constexpr (NeedDeriv) grad += fnp[k]*coefficient;
-      }
-      weight += value * mix[a*channels+c];
-      if constexpr (NeedDeriv) derivative += grad * mix[a*channels+c];
+    const float* coeff_c = mix + (pair * channels + c) * (basis + 1);
+    for (int k = 0; k <= basis; ++k) {
+      weight += fn[k] * coeff_c[k];
+      if constexpr (NeedDeriv) derivative += fnp[k] * coeff_c[k];
     }
   }
 }
@@ -340,7 +335,7 @@ static __global__ void descriptors(
     read_spin(n, i, type, active, spins, s);
     primitives_values_only(v, s, phi_i);
   }
-  const float* weights = parameters + (na+1)*v.channels;
+  const float* weights = parameters + types * types * v.channels * (basis + 1);
   const float* center = weights + v.path_count*v.channels;
   const int type_i = type[i];
   const int nn_i = nn[i];
@@ -498,7 +493,7 @@ static __global__ void forces(
   float s[3], center_pull[3] = {};
   double center_force[3] = {};
   double center_virial[CenterVirial ? 9 : 1] = {};
-  const float* weights = parameters + (na+1)*v.channels;
+  const float* weights = parameters + types * types * v.channels * (basis + 1);
   const float* center = weights + v.path_count*v.channels;
   // The compiled MD tile shares a center's adjoint in harmonic/spin space.
   // Center-spin values and derivatives do not depend on the neighbor. Fold
@@ -869,7 +864,7 @@ static __global__ void forces_fused3(
   float center_pull[3] = {};
   double center_force[3] = {};
   double center_virial[CenterVirial ? 9 : 1] = {};
-  const float* weights = parameters + (na + 1) * 3;
+  const float* weights = parameters + types * types * 3 * (basis + 1);
   const float* center = weights + v.path_count * 3;
 
   constexpr int harmonics = Layout::harmonic_capacity;
@@ -1303,7 +1298,7 @@ static __global__ void forces_components(
   constexpr unsigned mask = 0xffffffff;
   State& state = states[threadIdx.x / width];
   const int geometry_count = (v.lmax + 1) * (v.lmax + 1);
-  const float* weights = parameters + (na + 1) * v.channels;
+  const float* weights = parameters + types * types * v.channels * (basis + 1);
   const float* center = weights + v.path_count * v.channels;
   const int type_i = type[i];
   const int nn_i = nn[i];
@@ -1770,7 +1765,7 @@ static __global__ void descriptors_l0_fused(
   read_spin(n, i, type, active, spins, si);
   const float si2 = si[0] * si[0] + si[1] * si[1] + si[2] * si[2];
   const float phi_i[3] = {1.0f, si2, si2 * si2};
-  const float* weights = parameters + (na + 1) * v.channels;
+  const float* weights = parameters + types * types * v.channels * (basis + 1);
   const float* center = weights + v.path_count * v.channels;
   if (c_base == 0) {
     int column = structural_dim;
@@ -1820,7 +1815,7 @@ static __global__ void forces_l0_fused(
   if (i >= atom_count) return;
   const int c_base = chunk_id * 4;
   const int chunk_c = (v.channels - c_base) < 4 ? (v.channels - c_base) : 4;
-  const float* weights = parameters + (na + 1) * v.channels;
+  const float* weights = parameters + types * types * v.channels * (basis + 1);
   const float* center = weights + v.path_count * v.channels;
 
   float dp[4][3] = {};
@@ -2108,7 +2103,7 @@ static __global__ void descriptors_l1_tiled(
   smem_phi_i[group][8] = si2 * si2;
   #pragma unroll
   for (int m = 0; m < 16; ++m) smem_h[group][m] = 0.0f;
-  const float* weights = parameters + (na + 1) * v.channels;
+  const float* weights = parameters + types * types * v.channels * (basis + 1);
   const float* center = weights + v.path_count * v.channels;
   for (int t = 0; t < v.term_count; ++t) {
     const Term term = v.term(t);
@@ -2174,7 +2169,7 @@ static __global__ void forces_l1_fused(
   if (i >= atom_count) return;
   const int c_base = chunk_id * 4;
   const int chunk_c = (v.channels - c_base) < 4 ? (v.channels - c_base) : 4;
-  const float* weights = parameters + (na + 1) * v.channels;
+  const float* weights = parameters + types * types * v.channels * (basis + 1);
   const float* center = weights + v.path_count * v.channels;
   GroupState& st = states[group];
 
@@ -2583,7 +2578,7 @@ static __global__ void descriptors_s2_c3_warp(
 
   const int* fwd_offsets =
       coop_index + (G + v.spin_components + 1 + v.term_count + 26 + v.harmonic_count);
-  const float* weights = parameters + (na + 1) * v.channels;
+  const float* weights = parameters + types * types * v.channels * (basis + 1);
   const float* center = weights + v.path_count * v.channels;
 
   // Single pass over fwd_terms shared across all chunk_c channels simultaneously.
@@ -2800,7 +2795,7 @@ static __global__ void descriptors_s2_halfwarp(
   }
   const int* fwd_offsets =
       coop_index + (G + v.spin_components + 1 + v.term_count + 26 + v.harmonic_count);
-  const float* weights = parameters + (na + 1) * v.channels;
+  const float* weights = parameters + types * types * v.channels * (basis + 1);
   const float* center = weights + v.path_count * v.channels;
 
   for (int ck = 0; ck < chunk_c; ++ck) {
@@ -2899,7 +2894,7 @@ static __global__ void forces_s2_fused(
   if (i >= atom_count) return;
   const int c_base = chunk_id * MaxChunk;
   const int chunk_c = (v.channels - c_base) < MaxChunk ? (v.channels - c_base) : MaxChunk;
-  const float* weights = parameters + (na + 1) * v.channels;
+  const float* weights = parameters + types * types * v.channels * (basis + 1);
   const float* center = weights + v.path_count * v.channels;
   GroupState& st = states[group];
 
@@ -3360,7 +3355,7 @@ static __global__ void descriptors_components_fast(
   const int geometry_count = (v.lmax + 1) * (v.lmax + 1);
   const int* fwd_offsets =
       coop_index + (geometry_count + v.spin_components + 1 + v.term_count + 26 + v.harmonic_count);
-  const float* weights = parameters + (na + 1) * v.channels;
+  const float* weights = parameters + types * types * v.channels * (basis + 1);
   const float* center = weights + v.path_count * v.channels;
 
   for (int ck = 0; ck < chunk_c; ++ck) {

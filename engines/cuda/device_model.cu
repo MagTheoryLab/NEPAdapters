@@ -110,7 +110,12 @@ DeviceModel::DeviceModel(const HostModelParameters& host) {
       const bool wide = spin_density::md_wide(layout.lmax,layout.order,host.protocol.spin_soc);
       const bool forward_projected = spin_density::md_warp_density(harmonics,layout.spin_components);
       const bool paired = spin_density::md_paired(layout,host.protocol.spin_soc);
-      const float* weights = host.spin_parameters.data() + (host.protocol.n_max_angular+1)*layout.channels;
+      const std::size_t spin_radial_count =
+          static_cast<std::size_t>(host.protocol.num_types) *
+          static_cast<std::size_t>(host.protocol.num_types) *
+          static_cast<std::size_t>(layout.channels) *
+          static_cast<std::size_t>(host.protocol.spin_basis_size + 1);
+      const float* weights = host.spin_parameters.data() + spin_radial_count;
       std::size_t forward_rows = 0, forward_terms = 0, transpose_rows = 0;
       std::size_t transpose_terms = 0, transpose_neighbors = 0;
       if (forward_projected) {
@@ -142,18 +147,10 @@ DeviceModel::DeviceModel(const HostModelParameters& host) {
       const auto md_order = append(adjoint_order.data(),adjoint_order.size());
       std::size_t wide_radial = 0;
       if (wide) {
-        const int channels = layout.channels, types = host.protocol.num_types;
-        const int basis = host.protocol.spin_basis_size+1, na = host.protocol.n_max_angular+1;
-        const float* angular = host.descriptor_coefficients_type_pair_major.data() +
-          host.descriptor_layout.angular_offset;
-        std::vector<double> coeffs(static_cast<std::size_t>(types)*types*channels*basis,0);
-        for (int pair = 0; pair < types*types; ++pair)
-          for (int c = 0; c < channels; ++c)
-            for (int k = 0; k < basis; ++k)
-              for (int a = 0; a < na; ++a)
-                coeffs[(pair*channels+c)*basis+k] +=
-                  static_cast<double>(angular[(pair*na+a)*basis+k])*host.spin_parameters[a*channels+c];
-        wide_radial = append(coeffs.data(),coeffs.size());
+        std::vector<double> coeffs(spin_radial_count, 0.0);
+        for (std::size_t i = 0; i < spin_radial_count; ++i)
+          coeffs[i] = static_cast<double>(host.spin_parameters[i]);
+        wide_radial = append(coeffs.data(), coeffs.size());
       }
       std::vector<int> coop_index;
       std::vector<spin_density::CompactTerm> rev_terms;

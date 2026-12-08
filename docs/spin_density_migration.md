@@ -18,16 +18,16 @@ NEPAdapters 的 spin 后端对齐 GPUMD-MagTheoryLab `c516` 的
 
 新 spin 参数接在 ANN 和普通结构系数之后，顺序为：
 
-1. 径向混合 `radial_mix[(n_max_angular+1) * C]`；
+1. 带 `spin_radial independent` 时为有序元素对系数 `c_spin[T, T, C, K+1]`，其中 `K = spin_basis_size`；
 2. 路径权重 `path_weights[path_count * C]`；
 3. 中心混合 `center_mix[(primitive_count-1) * C]`。
 
-新描述符复用结构角向系数，删除旧独立磁性径向系数和
-`spin_projection_size`。文件的结构系数仍在读取时转置；新 spin 参数保持导出顺序。
+未标记的 version 1 文件在同一位置保存 `radial_mix[n_max_angular+1, C]`。
+读取器将其与结构角向系数相乘，得到等价的 `c_spin`。文件的结构系数仍在读取时转置；新 spin 参数保持导出顺序。
 `energy_reference` 仅用双精度恢复每元素能量零点。
 
 范围与 c516 对齐：`spin_compress=1..9`、`spin_l_max=0..4`、
-`spin_order=1..4`、`spin_basis_size=basis_size_angular=0..12`；
+`spin_order=1..4`、`spin_basis_size=0..12`（旧共享布局须等于结构角向基组阶数）；
 不再单独限制 spin 维数，总维数不超过 339（结构最多 103、spin 最多 236）。
 `spin_cutoff` 可以统一指定或按元素
 指定，pair cutoff 取平均，且每个值不能超过结构 radial cutoff。
@@ -37,7 +37,7 @@ NEPAdapters 的 spin 后端对齐 GPUMD-MagTheoryLab `c516` 的
 
 CPU 使用独立 FP64 forward/解析反向实现；CUDA 移植 c516 的布局、系数表、
 generic 核与 C3L2S2 编译布局，常用形状使用四线程协作。
-CUDA 预收缩结构角向系数与径向混合参数，删除旧 spin workspace。
+CPU 和 CUDA 均使用读取器展开后的有序元素对系数。
 LAMMPS 只负责邻居及输入/输出适配，CPU/CUDA 的 virial 顺序在公共边界转换。
 GPU 的 batch 当前仍按结构串行调度 spin，保持原 API 的多盒语义。
 本轮没有移植 c516 的 edge radial cache，也没有作吞吐提升声明。

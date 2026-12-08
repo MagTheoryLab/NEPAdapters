@@ -426,7 +426,7 @@ static __global__ void descriptors(
   SpinValue<Real> phi_i[Layout::spin_capacity];
   read_spin(n, i, type, active, spins, s);
   primitives_at(v, s, phi_i);
-  const float* weights = parameters + (na + 1) * v.channels;
+  const float* weights = parameters + types * types * v.channels * (basis + 1);
   const float* center = weights + v.path_count * v.channels;
   Real density[WarpDensity ? 1 : geometry][WarpDensity ? 1 : spin] = {};
   Real sums[WarpDensity ? (elements + lanes - 1) / lanes : 1] = {};
@@ -693,7 +693,7 @@ static __global__ void forces(
   constexpr int neighbor_offset = 4 * harmonics_per_channel;
   constexpr int adjoint_size = neighbor_offset + 9 * harmonics_per_channel;
   __shared__ volatile Real edge_pull[Quadratic ? adjoint_size * groups * channels : 1];
-  const float* weights = parameters + (na + 1) * v.channels;
+  const float* weights = parameters + types * types * v.channels * (basis + 1);
   const float* center = weights + v.path_count * v.channels;
   // Reuse each edge geometry across the channels in this batch.
   for (int channel = 0; channel < channel_count; ++channel) {

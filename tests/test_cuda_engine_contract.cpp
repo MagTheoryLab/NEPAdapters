@@ -228,7 +228,9 @@ int main() {
     return EXIT_FAILURE;
   const auto density_workspace = nep_adapters::cuda_backend::make_internal_neighbor_workspace_plan(density, 4, 1);
   if (!density_workspace.find_array("spin_moments")) return EXIT_FAILURE;
-  density.spin_basis_size++;
+  density.spin_basis_size = (density.basis_size_angular == 6) ? 10 : 6;
+  if (!nep_adapters::cuda_backend::supports_cuda_spin_shape(density)) return EXIT_FAILURE;
+  density.spin_basis_size = 13;
   if (nep_adapters::cuda_backend::supports_cuda_spin_shape(density)) return EXIT_FAILURE;
 
   const nep_adapters::cuda_backend::WorkspacePlan workspace =

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
 #include <limits>
 #include <locale>
 #include <map>
@@ -191,7 +192,11 @@ std::string normalize(Document& doc, std::vector<double>& reference,
     if (!spin) for (const auto& value : values) reference.push_back(number(value, "energy_reference"));
     else for (const auto& value : values) number(value, "energy_reference");
   }
-  int spin_dim = 0, spin_parameter_count = 0;
+  int spin_dim = 0, spin_parameter_count = 0, legacy_spin_parameter_count = 0;
+  int spin_compress = 0, spin_basis = 0;
+  const bool independent = spin && doc.fields.count("spin_radial");
+  if (independent && doc.field("spin_radial", 1, 1)[0] != "independent")
+    fail("unknown spin_radial layout");
   if (spin) {
     if (doc.field("spin_version", 1, 1)[0] != "1") fail("unsupported spin_version");
     const bool selected = doc.fields.count("spin_type");
@@ -212,11 +217,12 @@ std::string normalize(Document& doc, std::vector<double>& reference,
     const int na = doc.integer("n_max", 1, 8);
     const auto& basis = doc.field("basis_size", 2, 2);
     (void)basis;
-    if (sb != doc.integer("basis_size", 1, 12))
-      fail("spin_basis_size must equal the structural angular basis_size");
     const spin_density::Layout layout(c, l, order, soc);
     spin_dim = layout.dimension;
-    spin_parameter_count = layout.parameter_count(na + 1);
+    spin_compress = c;
+    spin_basis = sb;
+    spin_parameter_count = layout.independent_parameter_count(static_cast<int>(types), sb + 1);
+    legacy_spin_parameter_count = layout.parameter_count(na + 1);
     const auto& cutoff = doc.field("spin_cutoff", 1, types);
     if (cutoff.size() != 1 && cutoff.size() != types) fail("invalid spin_cutoff count");
     const auto& structural_cutoff = doc.field("cutoff", 4, 4);
@@ -238,8 +244,21 @@ std::string normalize(Document& doc, std::vector<double>& reference,
       }
       emit("spin_type", values);
     }
-    if (doc.fields.count("spin_wall")) {
-      const auto& values = doc.field("spin_wall", 4 * types, 4 * types);
+    const bool split_wall = doc.fields.count("spin_wall_low") || doc.fields.count("spin_wall_high");
+    if (doc.fields.count("spin_wall") || split_wall) {
+      Tokens values(4 * types, "0");
+      if (doc.fields.count("spin_wall")) {
+        if (split_wall) fail("mixed spin_wall model fields");
+        values = doc.field("spin_wall", 4 * types, 4 * types);
+      } else {
+        for (int side = 0; side < 2; ++side) {
+          const char* name = side == 0 ? "spin_wall_low" : "spin_wall_high";
+          if (!doc.fields.count(name)) continue;
+          const auto& pairs = doc.field(name, 2 * types, 2 * types);
+          for (std::size_t t = 0; t < types; ++t)
+            std::copy_n(pairs.begin() + 2 * t, 2, values.begin() + 4 * t + 2 * side);
+        }
+      }
       bool any_enabled = false;
       for (std::size_t t = 0; t < types; ++t) {
         const SpinWall wall{
@@ -309,7 +328,48 @@ std::string normalize(Document& doc, std::vector<double>& reference,
   ann_count = ann_count * types + (charge ? 2 : 1);
   if (model == "nep_polarizability") ann_count *= 2;
   const std::size_t radial_basis = (nr + 1) * (br + 1), angular_basis = (na + 1) * (ba + 1);
-  auto parameters = doc.block("parameters", ann_count + pairs * (radial_basis + angular_basis) + spin_parameter_count);
+  const std::size_t base_param_count = ann_count + pairs * (radial_basis + angular_basis);
+  const std::size_t indep_total = base_param_count + static_cast<std::size_t>(spin_parameter_count);
+  const std::size_t legacy_total =
+      base_param_count + static_cast<std::size_t>(legacy_spin_parameter_count);
+  const bool is_legacy_spin = spin && !independent;
+  if (is_legacy_spin && spin_basis != ba)
+    fail("shared spin radial layout requires matching angular basis_size");
+  Tokens parameters = doc.block("parameters", is_legacy_spin ? legacy_total : indep_total);
+  if (is_legacy_spin) {
+    const std::size_t na_count = static_cast<std::size_t>(na + 1);
+    const std::size_t sb_count = static_cast<std::size_t>(spin_basis + 1);
+    const std::size_t c_count = static_cast<std::size_t>(spin_compress);
+    const std::size_t ang_offset = ann_count + pairs * radial_basis;
+    std::vector<double> c_ang(pairs * angular_basis);
+    for (std::size_t i = 0; i < c_ang.size(); ++i)
+      c_ang[i] = number(parameters[ang_offset + i], "parameters", true);
+    std::vector<double> radial_mix(na_count * c_count);
+    for (std::size_t i = 0; i < radial_mix.size(); ++i)
+      radial_mix[i] = number(parameters[base_param_count + i], "parameters", true);
+    Tokens expanded;
+    expanded.reserve(indep_total);
+    expanded.insert(expanded.end(), parameters.begin(), parameters.begin() + base_param_count);
+    std::ostringstream fmt;
+    fmt.imbue(std::locale::classic());
+    fmt << std::setprecision(17);
+    for (std::size_t pair = 0; pair < pairs; ++pair) {
+      for (std::size_t c = 0; c < c_count; ++c) {
+        for (std::size_t k = 0; k < sb_count; ++k) {
+          double sum = 0.0;
+          for (std::size_t a = 0; a < na_count; ++a)
+            sum += c_ang[(pair * na_count + a) * sb_count + k] * radial_mix[a * c_count + c];
+          fmt.str("");
+          fmt.clear();
+          fmt << sum;
+          expanded.push_back(fmt.str());
+        }
+      }
+    }
+    expanded.insert(
+        expanded.end(), parameters.begin() + base_param_count + na_count * c_count, parameters.end());
+    parameters.swap(expanded);
+  }
   std::size_t offset = ann_count;
   for (const auto count : {radial_basis, angular_basis}) {
     const Tokens original(parameters.begin() + offset, parameters.begin() + offset + pairs * count);

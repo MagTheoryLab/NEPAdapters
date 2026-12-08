@@ -88,7 +88,7 @@ inline spin_density::Layout make_spin_density_layout(const ModelProtocol& p) {
 inline bool supports_cuda_spin_shape(const ModelProtocol& p) noexcept {
   return !p.spin_mode || (p.spin_mode == 1 && p.spin_compress >= 1 && p.spin_compress <= 9 &&
     p.spin_l_max >= 0 && p.spin_l_max <= 4 && p.spin_order >= 1 && p.spin_order <= 4 &&
-    p.spin_basis_size == p.basis_size_angular && p.spin_basis_size <= 12 &&
+    p.spin_basis_size >= 0 && p.spin_basis_size <= 12 &&
     (p.spin_soc == 0 || p.spin_soc == 1));
 }
 
