@@ -181,7 +181,7 @@ __device__ inline void displacement(int n, int i, int j, int, Geometry g,
   cuda_backend::minimum_image_delta(box, d[0], d[1], d[2], r[0], r[1], r[2]);
 }
 template<class Layout, bool NeedDeriv = true>
-__device__ inline void radial(Layout v, int slot, int plane, int c, int channels, int na, int basis, int pair, float cutoff,
+__device__ inline void radial(Layout v, int slot, int plane, int c, int channels, int basis, int pair, float cutoff,
                               float distance, const float* angular, const float* mix,
                               float& weight, float& derivative) {
   if (Layout::edge_cached) {
@@ -311,7 +311,7 @@ __device__ __forceinline__ void expand_primitives_deriv_inplace(
 
 template<class Layout, bool FactorCenter = false>
 static __global__ void descriptors(
-  Layout v, int atom_count, int n, int structural_dim, int types, int na, int basis, Geometry box,
+  Layout v, int atom_count, int n, int structural_dim, int types, int basis, Geometry box,
   const int* type, const int* active, const double* positions, const double* spins,
   const int* nn, const int* nl, const double* edges, int plane, const float* cutoffs,
   const float* angular, const float* parameters, float* moments, float* q) {
@@ -356,7 +356,7 @@ static __global__ void descriptors(
     float y[Layout::harmonic_capacity];
     spherical_values_only(v, u, y);
     float weight = 0.0f, derivative = 0.0f;
-    radial<Layout, false>(v, slot, plane, c, v.channels, na, basis, pair, cutoff, distance, angular, parameters, weight, derivative);
+    radial<Layout, false>(v, slot, plane, c, v.channels, basis, pair, cutoff, distance, angular, parameters, weight, derivative);
     const bool j_active = active[type_j] != 0;
     // Keep the compact C3L2 accumulation instead of another live density tensor.
     if constexpr (Layout::tile > 1) {
@@ -477,7 +477,7 @@ static __global__ void descriptors(
 
 template<class Layout, bool CenterVirial = false, bool FactorCenter = false>
 static __global__ void forces(
-  Layout v, int atom_count, int n, int structural_dim, int types, int na, int basis, Geometry box,
+  Layout v, int atom_count, int n, int structural_dim, int types, int basis, Geometry box,
   const int* type, const int* active, const double* positions, const double* spins,
   const int* nn, const int* nl, const double* edges, int plane, const float* cutoffs,
   const float* angular, const float* parameters, const float* moments, const float* fp,
@@ -656,7 +656,7 @@ static __global__ void forces(
     spherical(v, u, y);
     const bool j_active = active[type[j]] != 0;
     float weight, derivative;
-    radial(v, slot, plane, c, v.channels, na, basis, pair, cutoffs[pair], distance, angular, parameters, weight, derivative);
+    radial(v, slot, plane, c, v.channels, basis, pair, cutoffs[pair], distance, angular, parameters, weight, derivative);
     float radial_pull = 0, angular_pull[3] = {}, neighbor_pull[3] = {};
     if constexpr (Layout::tile > 1) {
       if (j_active) {
@@ -845,7 +845,7 @@ __device__ __forceinline__ void radial_fused3_contracted(
 
 template<class Layout, bool CenterVirial = false, bool FactorCenter = true, int BlockSize = 64>
 static __global__ void forces_fused3(
-  Layout v, int atom_count, int n, int structural_dim, int types, int na, int basis, Geometry box,
+  Layout v, int atom_count, int n, int structural_dim, int types, int basis, Geometry box,
   const int* __restrict__ type, const int* __restrict__ active,
   const double* __restrict__ positions, const double* __restrict__ spins,
   const int* __restrict__ nn, const int* __restrict__ nl, const double* edges, int plane,
@@ -1242,7 +1242,7 @@ __device__ __forceinline__ void radial_fused_chunk(
 // transposed density[ck][a][g] with single-pass lane=g contraction & factored w/dw, zero stack spill.
 template<class Layout, bool CenterVirial = false, int MaxChunk = 1, int BlockSize = 128>
 static __global__ void forces_components(
-  Layout v, int atom_count, int n, int structural_dim, int types, int na, int basis, Geometry box,
+  Layout v, int atom_count, int n, int structural_dim, int types, int basis, Geometry box,
   const int* __restrict__ type, const int* __restrict__ active,
   const double* __restrict__ positions, const double* __restrict__ spins,
   const int* __restrict__ nn, const int* __restrict__ nl, const double* edges, int plane,
@@ -1699,7 +1699,7 @@ static __global__ void forces_components(
 // General L=0 forward kernel: fuses up to 4 channels per chunk, tile=4, zero stack spill.
 template<class Layout, int Tile = 4>
 static __global__ void descriptors_l0_fused(
-  Layout v, int atom_count, int n, int structural_dim, int types, int na, int basis, Geometry box,
+  Layout v, int atom_count, int n, int structural_dim, int types, int basis, Geometry box,
   const int* __restrict__ type, const int* __restrict__ active,
   const double* __restrict__ positions, const double* __restrict__ spins,
   const int* __restrict__ nn, const int* __restrict__ nl, const double* edges, int plane,
@@ -1797,7 +1797,7 @@ static __global__ void descriptors_l0_fused(
 // General L=0 backward kernel: fuses up to 4 channels per chunk, tile=4, zero stack spill.
 template<class Layout, bool CenterVirial = false, int Tile = 4>
 static __global__ void forces_l0_fused(
-  Layout v, int atom_count, int n, int structural_dim, int types, int na, int basis, Geometry box,
+  Layout v, int atom_count, int n, int structural_dim, int types, int basis, Geometry box,
   const int* __restrict__ type, const int* __restrict__ active,
   const double* __restrict__ positions, const double* __restrict__ spins,
   const int* __restrict__ nn, const int* __restrict__ nl, const double* edges, int plane,
@@ -2009,7 +2009,7 @@ __device__ __forceinline__ void l1_spin_primitives(
 // General L=1 forward kernel: closed-form spin scalars, tile=4, SMEM output buffer, zero stack spill.
 template<class Layout, int Tile = 4>
 static __global__ void descriptors_l1_tiled(
-  Layout v, int atom_count, int n, int structural_dim, int types, int na, int basis, Geometry box,
+  Layout v, int atom_count, int n, int structural_dim, int types, int basis, Geometry box,
   const int* __restrict__ type, const int* __restrict__ active,
   const double* __restrict__ positions, const double* __restrict__ spins,
   const int* __restrict__ nn, const int* __restrict__ nl, const double* edges, int plane,
@@ -2044,7 +2044,7 @@ static __global__ void descriptors_l1_tiled(
     const float rinv = 1.0f / distance;
     u[0] = r[0] * rinv; u[1] = r[1] * rinv; u[2] = r[2] * rinv;
     float weight = 0.0f, derivative = 0.0f;
-    radial<Layout, false>(v, slot, plane, c, v.channels, na, basis, pair, cutoff, distance, angular, parameters, weight, derivative);
+    radial<Layout, false>(v, slot, plane, c, v.channels, basis, pair, cutoff, distance, angular, parameters, weight, derivative);
     const float wy0 = weight;
     const float wy1 = weight * (c1 * u[0]);
     const float wy2 = weight * (c1 * u[1]);
@@ -2139,7 +2139,7 @@ static __global__ void descriptors_l1_tiled(
 // 8-scalar spin polynomial, hoisted center_grad (zero per-edge center_grad reads), zero stack spill.
 template<class Layout, bool CenterVirial = false, int Tile = 8, int BlockSize = 64>
 static __global__ void forces_l1_fused(
-  Layout v, int atom_count, int n, int structural_dim, int types, int na, int basis, Geometry box,
+  Layout v, int atom_count, int n, int structural_dim, int types, int basis, Geometry box,
   const int* __restrict__ type, const int* __restrict__ active,
   const double* __restrict__ positions, const double* __restrict__ spins,
   const int* __restrict__ nn, const int* __restrict__ nl, const double* edges, int plane,
@@ -2418,7 +2418,7 @@ static __global__ void forces_l1_fused(
 // optional geometric moment store for O(1) center-spin pullback in forces_fused3.
 template<class Layout, bool StoreGeometric = false, int BlockSize = 128>
 static __global__ void descriptors_s2_c3_warp(
-  Layout v, int atom_count, int n, int structural_dim, int types, int na, int basis, Geometry box,
+  Layout v, int atom_count, int n, int structural_dim, int types, int basis, Geometry box,
   const int* __restrict__ type, const int* __restrict__ active,
   const double* __restrict__ positions, const double* __restrict__ spins,
   const int* __restrict__ nn, const int* __restrict__ nl, const double* edges, int plane,
@@ -2647,7 +2647,7 @@ static __global__ void descriptors_s2_c3_warp(
 // up to MaxChunk fused channels, register density accumulation, race-free 8-byte CompactTerm contraction.
 template<class Layout, int MaxL, int MaxChunk = 3, int BlockSize = 64>
 static __global__ void descriptors_s2_halfwarp(
-  Layout v, int atom_count, int n, int structural_dim, int types, int na, int basis, Geometry box,
+  Layout v, int atom_count, int n, int structural_dim, int types, int basis, Geometry box,
   const int* __restrict__ type, const int* __restrict__ active,
   const double* __restrict__ positions, const double* __restrict__ spins,
   const int* __restrict__ nn, const int* __restrict__ nl, const double* edges, int plane,
@@ -2860,7 +2860,7 @@ static __global__ void descriptors_s2_halfwarp(
 // race-free 8-byte CompactTerm setup, Cartesian quadratic spin contraction, hoisted center_grad, zero spill.
 template<class Layout, int MaxL, int MaxChunk = 3, bool CenterVirial = false, int Tile = 8, int BlockSize = 64>
 static __global__ void forces_s2_fused(
-  Layout v, int atom_count, int n, int structural_dim, int types, int na, int basis, Geometry box,
+  Layout v, int atom_count, int n, int structural_dim, int types, int basis, Geometry box,
   const int* __restrict__ type, const int* __restrict__ active,
   const double* __restrict__ positions, const double* __restrict__ spins,
   const int* __restrict__ nn, const int* __restrict__ nl, const double* edges, int plane,
@@ -3201,7 +3201,7 @@ static __global__ void forces_s2_fused(
 // single-pass lane=g register accumulation + multi-channel fusion, race-free CompactTerm contraction.
 template<class Layout, int MaxChunk = 1, int BlockSize = 128>
 static __global__ void descriptors_components_fast(
-  Layout v, int atom_count, int n, int structural_dim, int types, int na, int basis, Geometry box,
+  Layout v, int atom_count, int n, int structural_dim, int types, int basis, Geometry box,
   const int* __restrict__ type, const int* __restrict__ active,
   const double* __restrict__ positions, const double* __restrict__ spins,
   const int* __restrict__ nn, const int* __restrict__ nl, const double* edges, int plane,

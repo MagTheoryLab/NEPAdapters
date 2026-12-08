@@ -107,7 +107,7 @@ std::string write_struct_model_from_spin() {
 
   const std::vector<std::string> first = split(lines[0]);
   std::size_t cursor = 1;
-  int spin_compress = 0;
+  int spin_n_max = 0, spin_basis_size = 0;
   int spin_lmax = 0, spin_order = 0, spin_soc = 0;
   while (cursor < lines.size()) {
     const std::vector<std::string> tokens = split(lines[cursor]);
@@ -117,8 +117,10 @@ std::string write_struct_model_from_spin() {
       spin_order = as_int(tokens[1]);
     } else if (tokens[0] == "spin_soc") {
       spin_soc = as_int(tokens[1]);
-    } else if (tokens[0] == "spin_compress") {
-      spin_compress = as_int(tokens[1]);
+    } else if (tokens[0] == "spin_basis_size") {
+      spin_basis_size = as_int(tokens[1]);
+    } else if (tokens[0] == "spin_n_max") {
+      spin_n_max = as_int(tokens[1]);
     } else if (tokens[0] == "cutoff") {
       break;
     }
@@ -146,14 +148,14 @@ std::string write_struct_model_from_spin() {
   }
   const int hidden = as_int(ann_tokens[1]);
   const int struct_dim = (n_max_radial + 1) + (n_max_angular + 1) * channels;
-  const nep_adapters::spin_density::Layout layout(spin_compress, spin_lmax, spin_order, spin_soc);
+  const nep_adapters::spin_density::Layout layout(spin_n_max + 1, spin_lmax, spin_order, spin_soc);
   const int spin_dim = layout.dimension;
   const int spin_model_dim = struct_dim + spin_dim;
   const int ordinary_coeff_count =
       num_types * num_types *
       ((n_max_radial + 1) * (basis_radial + 1) +
        (n_max_angular + 1) * (basis_angular + 1));
-  const int spin_coeff_count = layout.parameter_count(n_max_angular + 1);
+  const int spin_coeff_count = layout.parameter_count(num_types, spin_basis_size + 1);
 
   std::vector<double> scalars;
   for (; cursor < lines.size(); ++cursor) {

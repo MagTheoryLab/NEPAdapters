@@ -49,8 +49,8 @@ class DensitySpinTest(unittest.TestCase):
                                                  (mforce, case['mforce']), (virial.sum(0), case['virial'])]:
                             np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-5)
 
-    def test_equal_size_spin_radial_layouts(self):
-        header = """nep 1 Fe
+    def test_inactive_pair_uses_its_radial_coefficient(self):
+        header = """nep 2 Fe Ge
 format_version 1
 model nep_spin
 spin_version 1
@@ -61,24 +61,29 @@ l_max 2 0 0
 ann 1 0
 spin_basis_size 0
 spin_l_max 0
-spin_compress 1
+spin_n_max 0
 spin_order 1
 spin_soc 1
 spin_scaler 1
+spin_type Fe
 spin_cutoff 4
-energy_reference 0
+energy_reference 0 0
 """
-        args = arguments(dict(types=['Fe', 'Fe'], positions=[[0., 0., 0.], [2., 0., 0.]],
-                              spins=[[0., 0., 1.], [1., 0., 0.]], cell=np.eye(3) * 16))
-        def descriptors(marker, coefficient):
-            params = [0] * 8 + [1, 2, coefficient, 1]
-            blocks = '@ parameters 12\n' + ''.join(f'{v}\n' for v in params) + '@ q_scaler 5\n' + '1\n' * 5
-            with load_model(BACKEND, str(self.variant(header + marker + blocks))) as model:
-                return model.descriptors_spin(*args)
-        marker = 'spin_radial independent\n'
-        old = descriptors('', 3)
-        np.testing.assert_allclose(old, descriptors(marker, 6), atol=1e-6)
-        self.assertGreater(np.max(np.abs(old - descriptors(marker, 3))), 1e-3)
+        args = (np.array([1, 1], np.int32), (np.eye(3) * 16).reshape(1, 9),
+                np.array([[0., 0., 0.], [2., 0., 0.]]),
+                np.array([[0., 0., 1.], [1., 0., 0.]]), np.array([2], np.int32))
+
+        def evaluate(ge_ge):
+            ann = [0, 0, 0, 1, 0, 0, 1] * 2 + [0]
+            params = ann + [0] * 8 + [0, 0, 0, ge_ge] + [1]
+            blocks = f'@ parameters {len(params)}\n' + ''.join(f'{v}\n' for v in params)
+            with load_model(BACKEND, str(self.variant(header + blocks + '@ q_scaler 5\n' + '1\n' * 5))) as model:
+                return model.calculate_spin(*args)
+
+        before, after = evaluate(0), evaluate(1)
+        self.assertGreater(np.max(np.abs(after[0] - before[0])), 1e-3)
+        self.assertGreater(np.max(np.abs(after[1] - before[1])), 1e-3)
+        np.testing.assert_array_equal(after[3], 0.)
 
     def test_split_spin_wall_matches_combined(self):
         model_text = self.path.read_text()
@@ -193,6 +198,10 @@ energy_reference 0
                     text + 'spin_projection_size 36\n', text + 'spin_dof_type Fe\n',
                     text.replace('spin_basis_size 8', 'spin_basis_size 7'),
                     text.replace('spin_l_max 2', 'spin_l_max 5'),
+                    text.replace('spin_n_max 2', 'spin_n_max 9'),
+                    text.replace('spin_n_max 2', 'spin_n_max -1'),
+                    text.replace('spin_n_max 2', 'spin_compress 3'),
+                    text + 'spin_radial independent\n',
                     text.replace('spin_order 2', 'spin_order 0'),
                     text.replace('spin_cutoff 6', 'spin_cutoff 7'),
                     text.replace('spin_cutoff 6', 'spin_cutoff 6 2.999 6'),

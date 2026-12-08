@@ -110,20 +110,20 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
   // General L=1 tiled/fused path (any channels, order, SOC/NoSOC).
   if constexpr (Layout::tile == 1 && Layout::harmonic_capacity == 4) {
     if (!backward) {
-      const int blocks = grid_blocks(count, p.spin_compress * 4, 128);
+      const int blocks = grid_blocks(count, layout.channels * 4, 128);
       spin_density::descriptors_l1_tiled<Layout, 4><<<blocks, 128, 0, stream>>>(
           layout, count, stride, p.struct_descriptor_dim,
-          p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+          p.num_types, p.spin_basis_size, geometry,
           w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
           w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
           m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.descriptors);
     } else {
-      const int num_chunks = (p.spin_compress + 3) / 4;
+      const int num_chunks = (layout.channels + 3) / 4;
       constexpr int kBlock = 64;
       const int blocks = grid_blocks(count, num_chunks * 8, kBlock);
       spin_density::forces_l1_fused<Layout, CenterVirial, 8, kBlock><<<blocks, kBlock, 0, stream>>>(
           layout, count, stride, p.struct_descriptor_dim,
-          p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+          p.num_types, p.spin_basis_size, geometry,
           w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
           w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
           m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.fp,
@@ -141,14 +141,14 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
     constexpr int kMaxL = (Layout::harmonic_capacity == 9) ? 2 : 3;
     if constexpr (kMaxL == 2) {
       constexpr int kMaxChunk = 3;
-      const int num_chunks = (p.spin_compress + kMaxChunk - 1) / kMaxChunk;
+      const int num_chunks = (layout.channels + kMaxChunk - 1) / kMaxChunk;
       if (!backward) {
-        if (p.spin_compress >= 2) {
+        if (layout.channels >= 2) {
           constexpr int kBlock = 128;
           const int blocks = grid_blocks(count, num_chunks * 32, kBlock);
           spin_density::descriptors_s2_c3_warp<Layout, FactorCenter, kBlock><<<blocks, kBlock, 0, stream>>>(
               layout, count, stride, p.struct_descriptor_dim,
-              p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+              p.num_types, p.spin_basis_size, geometry,
               w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
               w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
               m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.descriptors,
@@ -158,7 +158,7 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
           const int blocks = grid_blocks(count, 16, kBlock);
           spin_density::descriptors_s2_halfwarp<Layout, 2, 1, kBlock><<<blocks, kBlock, 0, stream>>>(
               layout, count, stride, p.struct_descriptor_dim,
-              p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+              p.num_types, p.spin_basis_size, geometry,
               w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
               w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
               m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.descriptors,
@@ -169,7 +169,7 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
         const int blocks = grid_blocks(count, num_chunks * 8, kBlock);
         spin_density::forces_s2_fused<Layout, 2, kMaxChunk, CenterVirial, 8, kBlock><<<blocks, kBlock, 0, stream>>>(
             layout, count, stride, p.struct_descriptor_dim,
-            p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+            p.num_types, p.spin_basis_size, geometry,
             w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
             w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
             m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.fp,
@@ -177,14 +177,14 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
             transfer ? w.spin_transfer_soa9 : nullptr, m.spin_coop_index, m.spin_rev_terms);
       }
     } else {
-      if (p.spin_compress == 1) {
+      if (layout.channels == 1) {
         constexpr int kMaxChunk = 1;
         constexpr int kBlock = 64;
         if (!backward) {
           const int blocks = grid_blocks(count, 16, kBlock);
           spin_density::descriptors_s2_halfwarp<Layout, 3, kMaxChunk, kBlock><<<blocks, kBlock, 0, stream>>>(
               layout, count, stride, p.struct_descriptor_dim,
-              p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+              p.num_types, p.spin_basis_size, geometry,
               w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
               w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
               m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.descriptors,
@@ -193,7 +193,7 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
           const int blocks = grid_blocks(count, 8, kBlock);
           spin_density::forces_s2_fused<Layout, 3, kMaxChunk, CenterVirial, 8, kBlock><<<blocks, kBlock, 0, stream>>>(
               layout, count, stride, p.struct_descriptor_dim,
-              p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+              p.num_types, p.spin_basis_size, geometry,
               w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
               w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
               m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.fp,
@@ -203,12 +203,12 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
       } else {
         constexpr int kMaxChunk = 2;
         constexpr int kBlock = 64;
-        const int num_chunks = (p.spin_compress + kMaxChunk - 1) / kMaxChunk;
+        const int num_chunks = (layout.channels + kMaxChunk - 1) / kMaxChunk;
         if (!backward) {
           const int blocks = grid_blocks(count, num_chunks * 16, kBlock);
           spin_density::descriptors_s2_halfwarp<Layout, 3, kMaxChunk, kBlock><<<blocks, kBlock, 0, stream>>>(
               layout, count, stride, p.struct_descriptor_dim,
-              p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+              p.num_types, p.spin_basis_size, geometry,
               w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
               w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
               m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.descriptors,
@@ -217,7 +217,7 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
           const int blocks = grid_blocks(count, num_chunks * 8, kBlock);
           spin_density::forces_s2_fused<Layout, 3, kMaxChunk, CenterVirial, 8, kBlock><<<blocks, kBlock, 0, stream>>>(
               layout, count, stride, p.struct_descriptor_dim,
-              p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+              p.num_types, p.spin_basis_size, geometry,
               w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
               w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
               m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.fp,
@@ -233,12 +233,12 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
   // General L>=2 warp-cooperative path (L=4 any order, or L=2,3 with S>=3, any channels, SOC/NoSOC).
   if constexpr (Layout::tile == 1 && Layout::harmonic_capacity >= 9) {
     if (!backward) {
-      if (p.spin_compress == 1) {
+      if (layout.channels == 1) {
         constexpr int kBlock = 128;
         const int warp_blocks = grid_blocks(count, 32, kBlock);
         spin_density::descriptors_components_fast<Layout, 1, kBlock><<<warp_blocks, kBlock, 0, stream>>>(
             layout, count, stride, p.struct_descriptor_dim,
-            p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+            p.num_types, p.spin_basis_size, geometry,
             w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
             w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
             m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.descriptors,
@@ -246,23 +246,23 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
       } else {
         constexpr int kMaxChunk = 2;
         constexpr int kBlock = 64;
-        const int num_chunks = (p.spin_compress + kMaxChunk - 1) / kMaxChunk;
+        const int num_chunks = (layout.channels + kMaxChunk - 1) / kMaxChunk;
         const int warp_blocks = grid_blocks(count, num_chunks * 32, kBlock);
         spin_density::descriptors_components_fast<Layout, kMaxChunk, kBlock><<<warp_blocks, kBlock, 0, stream>>>(
             layout, count, stride, p.struct_descriptor_dim,
-            p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+            p.num_types, p.spin_basis_size, geometry,
             w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
             w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
             m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.descriptors,
             m.spin_coop_index, m.spin_fwd_terms);
       }
-    } else if (p.spin_compress == 1) {
+    } else if (layout.channels == 1) {
       constexpr int kMaxChunk = 1;
       constexpr int kBlock = 128;
       const int warp_blocks = grid_blocks(count, 32, kBlock);
       spin_density::forces_components<Layout, CenterVirial, kMaxChunk, kBlock><<<warp_blocks, kBlock, 0, stream>>>(
           layout, count, stride, p.struct_descriptor_dim,
-          p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+          p.num_types, p.spin_basis_size, geometry,
           w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
           w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
           m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.fp,
@@ -271,11 +271,11 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
     } else {
       constexpr int kMaxChunk = 2;
       constexpr int kBlock = 64;
-      const int num_chunks = (p.spin_compress + kMaxChunk - 1) / kMaxChunk;
+      const int num_chunks = (layout.channels + kMaxChunk - 1) / kMaxChunk;
       const int warp_blocks = grid_blocks(count, num_chunks * 32, kBlock);
       spin_density::forces_components<Layout, CenterVirial, kMaxChunk, kBlock><<<warp_blocks, kBlock, 0, stream>>>(
           layout, count, stride, p.struct_descriptor_dim,
-          p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+          p.num_types, p.spin_basis_size, geometry,
           w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
           w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
           m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.fp,
@@ -287,11 +287,11 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
   }
 
   // Compiled 3-channel L=2 S=2 MD layouts (both SOC and NoSOC).
-  const int blocks = grid_blocks(count, p.spin_compress * Layout::tile, 128);
+  const int blocks = grid_blocks(count, layout.channels * Layout::tile, 128);
   if (!blocks) return;
   if (!backward) {
     spin_density::descriptors<Layout, FactorCenter><<<blocks, 128, 0, stream>>>(layout, count, stride, p.struct_descriptor_dim,
-      p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+      p.num_types, p.spin_basis_size, geometry,
       w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
       w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
       m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.descriptors);
@@ -299,13 +299,13 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
     if constexpr (Layout::contracted == 1 &&
                   Layout::tile >= 4 && Layout::harmonic_capacity == 9 &&
                   Layout::spin_capacity == 10) {
-      if (p.spin_compress == 3) {
+      if (layout.channels == 3) {
         constexpr int kFusedBlock = 64;
         const int fused_blocks = grid_blocks(count, Layout::tile, kFusedBlock);
         if (fused_blocks > 0) {
           spin_density::forces_fused3<Layout, CenterVirial, FactorCenter, kFusedBlock><<<fused_blocks, kFusedBlock, 0, stream>>>(
               layout, count, stride, p.struct_descriptor_dim,
-              p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+              p.num_types, p.spin_basis_size, geometry,
               w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
               w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
               m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.fp,
@@ -317,7 +317,7 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
       }
     }
     spin_density::forces<Layout, CenterVirial, FactorCenter><<<blocks, 128, 0, stream>>>(layout, count, stride, p.struct_descriptor_dim,
-      p.num_types, p.n_max_angular, p.spin_basis_size, geometry,
+      p.num_types, p.spin_basis_size, geometry,
       w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
       w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
       m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.fp,
@@ -361,7 +361,7 @@ void dispatch(const ModelProtocol& p, int count, const SimulationBox& box,
     return;
   }
 
-  if (p.spin_compress == 3 && p.spin_l_max == 2 && p.spin_order == 2) {
+  if (p.spin_n_max == 2 && p.spin_l_max == 2 && p.spin_order == 2) {
     if (p.spin_soc) {
       if (backward) {
         launch<true, CenterVirial>(spin_density::MDLayoutSOC<8>{}, p, count, box, m, w, backward, target, transfer, stream);

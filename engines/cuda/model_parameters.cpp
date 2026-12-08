@@ -254,7 +254,7 @@ HostModelParameters load_host_model_parameters(const std::string& model_path) {
 
   if (protocol.spin_mode) {
     const std::size_t radial_count =
-        type_pairs * static_cast<std::size_t>(protocol.spin_compress) *
+        type_pairs * static_cast<std::size_t>(protocol.spin_n_max + 1) *
         static_cast<std::size_t>(protocol.spin_basis_size + 1);
     packed.spin_radial_coefficients.assign(
         packed.spin_parameters.begin(),

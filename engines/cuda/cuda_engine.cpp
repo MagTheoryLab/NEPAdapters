@@ -1044,7 +1044,7 @@ class CudaModel : public nep_adapters::Model {
           static_cast<std::size_t>(protocol_.neighbor_capacity_radial),
           static_cast<std::size_t>(protocol_.neighbor_capacity_angular),
           static_cast<std::size_t>(protocol_.descriptor_dim),
-          static_cast<std::size_t>(protocol_.spin_compress) * 32,
+          static_cast<std::size_t>(protocol_.spin_n_max + 1) * 32,
           std::size_t{9}});
       const bool spin_batch_fits = batch.num_structures > 1 &&
           static_cast<std::size_t>(batch.total_atoms) <=

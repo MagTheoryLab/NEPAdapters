@@ -1,5 +1,5 @@
 spin_density_oracle_v1
-model_sha256 1416d155697b140440cd0405cccddd91fd629894ab88a7f3fbf7edcc270ac4f1
+model_sha256 d1c668e528783632a5167e57b1dd8b3b57659e399daae7948c526218411e76ae
 descriptor_dim 64
 active 1 0 0
 case large 4

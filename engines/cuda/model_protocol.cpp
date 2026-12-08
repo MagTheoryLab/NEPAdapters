@@ -370,7 +370,7 @@ std::vector<std::string> parse_spin_block(
     if (key == "spin_baseline") {
       for (int t = 0; t < p.num_types; ++t) p.spin_baseline.push_back(parse_double(v[t+1]));
     } else if (key == "spin_basis_size") p.spin_basis_size = parse_int(v[1]);
-    else if (key == "spin_compress") p.spin_compress = parse_int(v[1]);
+    else if (key == "spin_n_max") p.spin_n_max = parse_int(v[1]);
     else if (key == "spin_l_max") p.spin_l_max = parse_int(v[1]);
     else if (key == "spin_order") p.spin_order = parse_int(v[1]);
     else if (key == "spin_soc") p.spin_soc = parse_int(v[1]);
@@ -399,7 +399,7 @@ void finalize_counts(ModelProtocol& protocol) {
     const auto layout = make_spin_density_layout(protocol);
     protocol.spin_descriptor_dim = layout.dimension;
     protocol.spin_parameter_count =
-        layout.independent_parameter_count(protocol.num_types, protocol.spin_basis_size + 1);
+        layout.parameter_count(protocol.num_types, protocol.spin_basis_size + 1);
   }
   protocol.descriptor_dim =
       protocol.struct_descriptor_dim + protocol.spin_descriptor_dim;

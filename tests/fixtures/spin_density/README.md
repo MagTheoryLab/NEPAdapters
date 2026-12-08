@@ -2,8 +2,8 @@
 
 上游来源：GPUMD-MagTheoryLab `c516@cd6ed6b9f46646176486dafc418a36453fb68c70`。
 
-- `soc/`：原样复制上游 `tests_pytest/fixtures/nep_spin/c1l0s1`、`c3l2s2`、
-  `c2l4s4` 的 `.nep` 与 `.json`；每套包含 large/triclinic/zero/isolated，合计 12 状态。
+- `soc/`：参考标签来自上游 `tests_pytest/fixtures/nep_spin/c1l0s1`、`c3l2s2`、
+  `c2l4s4`。势文件使用独立径向系数和零起始的 `spin_n_max`；每套包含 large/triclinic/zero/isolated，合计 12 状态。
   标签由上游 `tests_pytest/generate_spin_oracles.py` 使用独立 e3nn FP64/autograd
   参考模型生成；JSON 保留模型 SHA256 和全部参考 Python 源文件的 SHA256。
 - `nosoc/`：用上游 `tests_pytest/validate_spin_nosoc.py` 的独立 Legendre oracle

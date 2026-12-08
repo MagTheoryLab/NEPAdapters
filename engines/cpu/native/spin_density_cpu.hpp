@@ -2087,8 +2087,7 @@ inline void nosoc_gradients_c_inner(
   }
 }
 
-// Parameters here start at the path weights; radial mixing has already been
-// contracted with the structural angular coefficients by the caller.
+// Parameters here start at the path weights, following the per-pair radial coefficients.
 inline void forward(const Layout& layout, int atom, const PrimitiveTable& primitives,
                     const double* weights, const std::vector<Edge>& edges,
                     CenterScratch& scratch, double* q,

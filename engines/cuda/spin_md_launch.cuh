@@ -82,11 +82,11 @@ void launch(Layout layout, const cuda_backend::ModelProtocol& p, int count,
     auto* geometric = m.spin_transpose.neighbor_weights
       ? w.spin_moments + static_cast<std::size_t>(n)*layout.channels*layout.components : nullptr;
     const std::size_t total_threads =
-        static_cast<std::size_t>(count) * static_cast<std::size_t>(p.spin_compress) *
+        static_cast<std::size_t>(count) * static_cast<std::size_t>(layout.channels) *
         static_cast<std::size_t>(lanes);
     const int blocks = static_cast<int>((total_threads + 63) / 64);
     descriptors<warp_density,UseRadialCache><<<blocks,64,0,stream>>>(
-      layout,count,n,p.struct_descriptor_dim,p.num_types,p.n_max_angular,p.spin_basis_size,
+      layout,count,n,p.struct_descriptor_dim,p.num_types,p.spin_basis_size,
       geometry,w.types,m.spin_dof_type_active,w.positions_soa3,w.spins_soa3,w.nn_radial,
       w.nl_radial_slot_major,nullptr,plane,m.spin_cutoff_pair,coefficients,params,
       w.spin_moments,w.descriptors,m.spin_forward,geometric,cache);
@@ -97,7 +97,7 @@ void launch(Layout layout, const cuda_backend::ModelProtocol& p, int count,
     auto launch_force = [&](auto fuse, auto cached) {
       constexpr bool fused = decltype(fuse)::value, paired = decltype(cached)::value;
       constexpr int batch = fused ? 3 : 1;
-      const int batches = (p.spin_compress+batch-1)/batch;
+      const int batches = (layout.channels+batch-1)/batch;
       const std::size_t total_threads =
           static_cast<std::size_t>(count) * static_cast<std::size_t>(batches) *
           static_cast<std::size_t>(Layout::tile);
@@ -105,7 +105,7 @@ void launch(Layout layout, const cuda_backend::ModelProtocol& p, int count,
       // NVCC/MSVC can capture an enclosing constexpr as a closure member here.
       forces<Layout,true,Quadratic,fused,paired,UseRadialCache,!std::is_same_v<Coordinates,GhostCoordinates>>
         <<<blocks,64,0,stream>>>(
-          layout,count,n,p.struct_descriptor_dim,p.num_types,p.n_max_angular,p.spin_basis_size,
+          layout,count,n,p.struct_descriptor_dim,p.num_types,p.spin_basis_size,
           geometry,w.types,m.spin_dof_type_active,w.positions_soa3,w.spins_soa3,w.nn_radial,
           w.nl_radial_slot_major,nullptr,plane,m.spin_cutoff_pair,coefficients,params,
           w.spin_moments,w.fp,w.force_soa3,w.mforce_soa3,w.virial_soa9,virial_mode,
@@ -113,7 +113,7 @@ void launch(Layout layout, const cuda_backend::ModelProtocol& p, int count,
           m.spin_md_adjoint_order,m.spin_transpose,cache);
     };
     if constexpr (can_fuse) {
-      if (p.spin_compress > 1) {
+      if (layout.channels > 1) {
         constexpr bool compact = md_compact_rows(Layout::tile,
           Layout::harmonic_capacity*Layout::spin_capacity,true);
         if constexpr (compact)
