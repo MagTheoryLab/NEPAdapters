@@ -49,6 +49,50 @@ class DensitySpinTest(unittest.TestCase):
                                                  (mforce, case['mforce']), (virial.sum(0), case['virial'])]:
                             np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-5)
 
+    def test_equal_size_spin_radial_layouts(self):
+        header = """nep 1 Fe
+format_version 1
+model nep_spin
+spin_version 1
+cutoff 5 4 16 16
+n_max 0 0
+basis_size 0 0
+l_max 2 0 0
+ann 1 0
+spin_basis_size 0
+spin_l_max 0
+spin_compress 1
+spin_order 1
+spin_soc 1
+spin_scaler 1
+spin_cutoff 4
+energy_reference 0
+"""
+        args = arguments(dict(types=['Fe', 'Fe'], positions=[[0., 0., 0.], [2., 0., 0.]],
+                              spins=[[0., 0., 1.], [1., 0., 0.]], cell=np.eye(3) * 16))
+        def descriptors(marker, coefficient):
+            params = [0] * 8 + [1, 2, coefficient, 1]
+            blocks = '@ parameters 12\n' + ''.join(f'{v}\n' for v in params) + '@ q_scaler 5\n' + '1\n' * 5
+            with load_model(BACKEND, str(self.variant(header + marker + blocks))) as model:
+                return model.descriptors_spin(*args)
+        marker = 'spin_radial independent\n'
+        old = descriptors('', 3)
+        np.testing.assert_allclose(old, descriptors(marker, 6), atol=1e-6)
+        self.assertGreater(np.max(np.abs(old - descriptors(marker, 3))), 1e-3)
+
+    def test_split_spin_wall_matches_combined(self):
+        model_text = self.path.read_text()
+        args = arguments(self.case)
+        combined = 'spin_wall 0 0 1.2 0.8  0 0 0 0  0 0 0 0\n'
+        split = 'spin_wall_high 1.2 0.8  0 0  0 0\n'
+        with load_model(BACKEND, str(self.variant(model_text + combined))) as model:
+            expected = model.calculate_spin(*args)
+        with load_model(BACKEND, str(self.variant(model_text + split))) as model:
+            for before, after in zip(expected, model.calculate_spin(*args)):
+                np.testing.assert_array_equal(before, after)
+        with self.assertRaises((ValueError, RuntimeError)):
+            load_model(BACKEND, str(self.variant(model_text + split + combined)))
+
     def test_multibox_batch_and_descriptors(self):
         data = json.loads(self.path.with_suffix('.json').read_text())['cases']
         cases = [data['large'], data['triclinic']]
@@ -151,6 +195,7 @@ class DensitySpinTest(unittest.TestCase):
                     text.replace('spin_l_max 2', 'spin_l_max 5'),
                     text.replace('spin_order 2', 'spin_order 0'),
                     text.replace('spin_cutoff 6', 'spin_cutoff 7'),
+                    text.replace('spin_cutoff 6', 'spin_cutoff 6 2.999 6'),
                     text.replace('spin_type Fe', 'spin_type Fe Fe'),
                     text.replace('l_max 4 2 0', 'l_max 4 1 0')]
         for i, variant in enumerate(variants):

@@ -398,7 +398,8 @@ void finalize_counts(ModelProtocol& protocol) {
     if (!supports_cuda_spin_shape(protocol)) throw UnsupportedModelProtocol("unsupported density spin shape");
     const auto layout = make_spin_density_layout(protocol);
     protocol.spin_descriptor_dim = layout.dimension;
-    protocol.spin_parameter_count = layout.parameter_count(protocol.n_max_angular + 1);
+    protocol.spin_parameter_count =
+        layout.independent_parameter_count(protocol.num_types, protocol.spin_basis_size + 1);
   }
   protocol.descriptor_dim =
       protocol.struct_descriptor_dim + protocol.spin_descriptor_dim;
