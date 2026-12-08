@@ -229,9 +229,11 @@ std::string normalize(Document& doc, std::vector<double>& reference,
     const double radial = number(structural_cutoff[0], "cutoff");
     const double angular = number(structural_cutoff[1], "cutoff");
     if (angular < 3 || radial > 100) fail("spin cutoff requires 3 <= angular <= radial <= 100");
-    for (const auto& value : cutoff)
-      if (number(value, "spin_cutoff") <= 0 || number(value, "spin_cutoff") > radial)
-        fail("spin_cutoff must be positive and not exceed the structural radial cutoff");
+    for (const auto& value : cutoff) {
+      const double radius = number(value, "spin_cutoff");
+      if (radius < 3 || radius > radial)
+        fail("spin_cutoff must be at least 3 A and not exceed the structural radial cutoff");
+    }
     emit("spin_cutoff", cutoff);
     std::set<std::string> active_types;
     if (selected) {

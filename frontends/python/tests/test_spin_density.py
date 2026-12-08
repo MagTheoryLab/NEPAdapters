@@ -195,6 +195,7 @@ energy_reference 0
                     text.replace('spin_l_max 2', 'spin_l_max 5'),
                     text.replace('spin_order 2', 'spin_order 0'),
                     text.replace('spin_cutoff 6', 'spin_cutoff 7'),
+                    text.replace('spin_cutoff 6', 'spin_cutoff 6 2.999 6'),
                     text.replace('spin_type Fe', 'spin_type Fe Fe'),
                     text.replace('l_max 4 2 0', 'l_max 4 1 0')]
         for i, variant in enumerate(variants):
