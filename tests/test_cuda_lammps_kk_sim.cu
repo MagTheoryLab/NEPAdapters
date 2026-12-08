@@ -1171,7 +1171,7 @@ std::string write_synthetic_spin_l4_model(
     const std::string& tag,
     int spin_order,
     int spin_soc,
-    int spin_compress) {
+    int spin_n_max) {
   nep_adapters::cuda_backend::ModelProtocol p{};
   p.version = 4;
   p.num_types = 1;
@@ -1190,7 +1190,7 @@ std::string write_synthetic_spin_l4_model(
   p.spin_mode = 1;
   p.spin_basis_size = 2;
   p.spin_l_max = 4;
-  p.spin_compress = spin_compress;
+  p.spin_n_max = spin_n_max;
   p.spin_order = spin_order;
   p.spin_soc = spin_soc;
   p.spin_scaler = 1;
@@ -1206,7 +1206,7 @@ std::string write_synthetic_spin_l4_model(
   const std::size_t ord_desc_count =
       static_cast<std::size_t>(p.n_max_radial + 1) * (p.basis_size_radial + 1) +
       static_cast<std::size_t>(p.n_max_angular + 1) * (p.basis_size_angular + 1);
-  const std::size_t spin_param_count = layout.parameter_count(p.n_max_angular + 1);
+  const std::size_t spin_param_count = layout.parameter_count(p.num_types, p.spin_basis_size + 1);
   const std::size_t total_params = ann_count + ord_desc_count + spin_param_count;
 
   const std::string model_path =
@@ -1225,7 +1225,7 @@ std::string write_synthetic_spin_l4_model(
       << "ann 4 0\n"
       << "spin_basis_size 2\n"
       << "spin_l_max 4\n"
-      << "spin_compress " << spin_compress << "\n"
+      << "spin_n_max " << spin_n_max << "\n"
       << "spin_order " << spin_order << "\n"
       << "spin_soc " << spin_soc << "\n"
       << "spin_scaler 1\n"
@@ -1245,9 +1245,9 @@ std::string write_synthetic_spin_l4_model(
   return model_path;
 }
 
-bool check_spin_l4_shape(const std::string& tag, int spin_order, int spin_soc, int spin_compress) {
+bool check_spin_l4_shape(const std::string& tag, int spin_order, int spin_soc, int spin_n_max) {
   const std::string model_path =
-      write_synthetic_spin_l4_model(tag, spin_order, spin_soc, spin_compress);
+      write_synthetic_spin_l4_model(tag, spin_order, spin_soc, spin_n_max);
   NepaModel* model = nullptr;
   if (nepa_load_model("cuda", model_path.c_str(), &model) != NEPA_STATUS_OK ||
       model == nullptr) {
@@ -1366,9 +1366,9 @@ bool check_spin_l4_shape(const std::string& tag, int spin_order, int spin_soc, i
 }
 
 bool run_spin_l4_low_order_case() {
-  return check_spin_l4_shape("l4s1_nosoc_c1", 1, 0, 1) &&
-         check_spin_l4_shape("l4s2_nosoc_c1", 2, 0, 1) &&
-         check_spin_l4_shape("l4s2_soc_c2", 2, 1, 2);
+  return check_spin_l4_shape("l4s1_nosoc_c1", 1, 0, 0) &&
+         check_spin_l4_shape("l4s2_nosoc_c1", 2, 0, 0) &&
+         check_spin_l4_shape("l4s2_soc_c2", 2, 1, 1);
 }
 
 bool run_unfused_zbl_and_edge_cases() {

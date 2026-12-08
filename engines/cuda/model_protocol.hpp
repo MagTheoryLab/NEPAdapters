@@ -40,7 +40,7 @@ struct ModelProtocol {
   int descriptor_dim = 0;
   int struct_descriptor_dim = 0;
   int spin_descriptor_dim = 0;
-  int spin_compress = 0;
+  int spin_n_max = 0;
   int spin_basis_size = 0;
   int spin_l_max = 0;
   int spin_order = 0;
@@ -83,10 +83,10 @@ struct ModelProtocol {
 };
 
 inline spin_density::Layout make_spin_density_layout(const ModelProtocol& p) {
-  return spin_density::Layout(p.spin_compress, p.spin_l_max, p.spin_order, p.spin_soc);
+  return spin_density::Layout(p.spin_n_max + 1, p.spin_l_max, p.spin_order, p.spin_soc);
 }
 inline bool supports_cuda_spin_shape(const ModelProtocol& p) noexcept {
-  return !p.spin_mode || (p.spin_mode == 1 && p.spin_compress >= 1 && p.spin_compress <= 9 &&
+  return !p.spin_mode || (p.spin_mode == 1 && p.spin_n_max >= 0 && p.spin_n_max <= 8 &&
     p.spin_l_max >= 0 && p.spin_l_max <= 4 && p.spin_order >= 1 && p.spin_order <= 4 &&
     p.spin_basis_size >= 0 && p.spin_basis_size <= 12 &&
     (p.spin_soc == 0 || p.spin_soc == 1));

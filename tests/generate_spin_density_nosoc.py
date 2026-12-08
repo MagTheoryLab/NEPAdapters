@@ -151,7 +151,8 @@ class Oracle:
         for t in range(3):
             parameters.extend(self.W[t].flatten()); parameters.extend(self.b[t]); parameters.extend(self.v[t])
         parameters += [self.b1]+[0.]*(9*(self.nr+1)*9)+[self.coefficient]*(9*(self.na+1)*9)
-        for array in (self.mix, self.weight, self.center):
+        radial = np.broadcast_to((self.coefficient * self.mix.sum(axis=0))[:, None], (3, 3, self.C, 9))
+        for array in (radial, self.weight, self.center):
             parameters.extend(array.flatten())
         text = f'''nep 3 Fe Bi O
 format_version 1
@@ -164,7 +165,7 @@ l_max {'8 2 1' if self.struct_dim == 103 else '4 2 0'}
 ann {self.H} 0
 spin_basis_size 8
 spin_l_max {self.L}
-spin_compress {self.C}
+spin_n_max {self.C - 1}
 spin_order {self.S}
 spin_soc 0
 spin_scaler 1

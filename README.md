@@ -207,9 +207,9 @@ LAMMPS 有两种支持的安装方式：
 Spin 已切换到 GPUMD-MagTheoryLab `c516@cd6ed6b9` 的密度描述符，统一使用
 `model nep_spin` / `spin_version 1`，由 `spin_soc 0/1` 选择非 SOC/SOC。
 旧 Spin1/2/3 实现和模型读取已删除，包括旧块格式 `nep_spin3`；旧模型需要重新训练并按新格式导出，
-不能只改版本号沿用权重。带 `spin_radial independent` 的 version 1 模型按有序元素对读取独立的
+不能只改版本号沿用权重。version 1 模型按有序元素对读取独立的
 `c_spin[中心, 邻居, 通道, 基函数]`，其后依次为路径权重和中心混合参数。
-未标记的 version 1 模型按原布局读取，将结构角向系数和径向混合矩阵相乘。迁移范围和验证见
+磁性径向通道数为 `spin_n_max + 1`。迁移范围和验证见
 [描述符迁移说明](docs/spin_density_migration.md)。
 
 `spin_type Fe` 选择具有自旋自由度的元素；Fe 以外元素的有效自旋与返回磁力为零。

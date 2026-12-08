@@ -34,7 +34,7 @@ public:
     bool spin_type_semantics = false;
     int spin_dim = 0;
     int struct_dim = 0;
-    int spin_compress = 0;
+    int spin_n_max = 0;
     int spin_basis_size = 0;
     int spin_l_max = 0;
     int spin_order = 0;
@@ -108,7 +108,6 @@ public:
     const double* b1_pol;
     std::vector<double> c_radial_pair;
     std::vector<double> c_angular_pair;
-    std::vector<double> c_spin_radial_pair;
   };
 
   struct ZBL {

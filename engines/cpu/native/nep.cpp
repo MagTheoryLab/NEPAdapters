@@ -315,13 +315,6 @@ void cache_descriptor_coefficients(const NEP::ParaMB& paramb, NEP::ANN& annmb)
       }
     }
   }
-
-  if (paramb.spin_mode > 0 && annmb.c_spin != nullptr && paramb.spin_compress > 0) {
-    const std::size_t spin_basis = static_cast<std::size_t>(paramb.spin_basis_size + 1);
-    const std::size_t spin_c = static_cast<std::size_t>(paramb.spin_compress);
-    const std::size_t spin_radial_count = paramb.num_types_sq * spin_c * spin_basis;
-    annmb.c_spin_radial_pair.assign(annmb.c_spin, annmb.c_spin + spin_radial_count);
-  }
 }
 
 #ifdef USE_TABLE_FOR_RADIAL_FUNCTIONS
@@ -5345,29 +5338,11 @@ void make_spin_edge_weights(
   find_fc_and_fcp(cutoff, inv_cutoff, distance, fc, fcp);
   find_fn_and_fnp(p.spin_basis_size, inv_cutoff, distance, fc, fcp, fn, fnp);
   const int basis = p.spin_basis_size + 1;
-  if (!ann.c_spin_radial_pair.empty()) {
-    const double* pair_coeff =
-      ann.c_spin_radial_pair.data() +
-      static_cast<std::size_t>(pair) * static_cast<std::size_t>(p.spin_compress) *
-        static_cast<std::size_t>(basis);
-    for (int c = 0; c < p.spin_compress; ++c) {
-      const double* coeff_c = pair_coeff + static_cast<std::size_t>(c) * basis;
-      double w = 0.0;
-      double dw = 0.0;
-      for (int k = 0; k < basis; ++k) {
-        w += coeff_c[k] * fn[k];
-        dw += coeff_c[k] * fnp[k];
-      }
-      edge.weights[c] = w;
-      edge.derivatives[c] = dw;
-    }
-    return;
-  }
   const double* pair_coeff =
     ann.c_spin +
-    static_cast<std::size_t>(pair) * static_cast<std::size_t>(p.spin_compress) *
+    static_cast<std::size_t>(pair) * static_cast<std::size_t>(p.spin_n_max + 1) *
       static_cast<std::size_t>(basis);
-  for (int c = 0; c < p.spin_compress; ++c) {
+  for (int c = 0; c <= p.spin_n_max; ++c) {
     const double* coeff_c = pair_coeff + static_cast<std::size_t>(c) * basis;
     double w = 0.0;
     double dw = 0.0;
@@ -5417,10 +5392,9 @@ void fill_spin_edge_weights_batch(
     return;
   }
   const int basis = p.spin_basis_size + 1;
-  const int cmax = p.spin_compress;
+  const int cmax = p.spin_n_max + 1;
   const bool use_precomputed_cutoffs = !p.spin_cutoff_inv_pair.empty();
-  const bool use_pair_coeff = !ann.c_spin_radial_pair.empty();
-  if (!use_precomputed_cutoffs || !use_pair_coeff || p.spin_basis_size < 1) {
+  if (!use_precomputed_cutoffs || p.spin_basis_size < 1) {
     for (int e = 0; e < count; ++e) {
       make_spin_edge_weights(p, ann, edge_pairs[e], edges[e].distance, edges[e]);
     }
@@ -5429,7 +5403,7 @@ void fill_spin_edge_weights_batch(
 
   constexpr int kVec = 8;
   const double* NEP_RESTRICT inv_rc_table = p.spin_cutoff_inv_pair.data();
-  const double* NEP_RESTRICT pair_coeff_all = ann.c_spin_radial_pair.data();
+  const double* NEP_RESTRICT pair_coeff_all = ann.c_spin;
   const std::size_t pair_stride = static_cast<std::size_t>(cmax) * static_cast<std::size_t>(basis);
 
   for (int e0 = 0; e0 < count; e0 += kVec) {
@@ -5581,7 +5555,7 @@ void fill_spin_batch_descriptor(
   nep_adapters::cpu_spin::PrimitiveTable& primitives,
   std::vector<double>* saved_moments = nullptr)
 {
-  const auto layout = nep_adapters::spin_density::Layout(paramb.spin_compress, paramb.spin_l_max, paramb.spin_order, paramb.spin_soc);
+  const auto layout = nep_adapters::spin_density::Layout(paramb.spin_n_max + 1, paramb.spin_l_max, paramb.spin_order, paramb.spin_soc);
   const std::size_t moment_count = layout.channels * layout.components;
   if (saved_moments) saved_moments->resize(static_cast<std::size_t>(atom_count) * moment_count);
   primitives.resize(static_cast<std::size_t>(atom_count) * layout.spin_components);
@@ -5600,7 +5574,7 @@ void fill_spin_batch_descriptor(
         paramb, annmb, atom_count, atom, neighbor_count, neighbors, types,
         x12, y12, z12, edges);
       nep_adapters::cpu_spin::forward(layout, atom, primitives,
-        annmb.c_spin + paramb.num_types_sq * static_cast<std::size_t>(paramb.spin_compress) * static_cast<std::size_t>(paramb.spin_basis_size + 1), edges, scratch, raw.data());
+        annmb.c_spin + paramb.num_types_sq * static_cast<std::size_t>(paramb.spin_n_max + 1) * static_cast<std::size_t>(paramb.spin_basis_size + 1), edges, scratch, raw.data());
     }
     if (saved_moments)
       std::copy_n(scratch.moments.data(), moment_count,
@@ -5631,7 +5605,7 @@ void add_spin_batch_gradient(
   const std::vector<double>& saved_moments,
   const nep_adapters::cpu_spin::PrimitiveTable& primitives)
 {
-  const auto layout = nep_adapters::spin_density::Layout(paramb.spin_compress, paramb.spin_l_max, paramb.spin_order, paramb.spin_soc);
+  const auto layout = nep_adapters::spin_density::Layout(paramb.spin_n_max + 1, paramb.spin_l_max, paramb.spin_order, paramb.spin_soc);
   const std::size_t moment_count = layout.channels * layout.components;
   if (saved_moments.size() != static_cast<std::size_t>(atom_count) * moment_count)
     throw std::logic_error("spin forward moment cache size mismatch");
@@ -5648,7 +5622,7 @@ void add_spin_batch_gradient(
     scratch.moments.assign(moments, moments + moment_count);
     double center_spin_gradient[3] = {};
     nep_adapters::cpu_spin::gradients(
-      layout, atom, primitives, annmb.c_spin + paramb.num_types_sq * static_cast<std::size_t>(paramb.spin_compress) * static_cast<std::size_t>(paramb.spin_basis_size + 1), edges,
+      layout, atom, primitives, annmb.c_spin + paramb.num_types_sq * static_cast<std::size_t>(paramb.spin_n_max + 1) * static_cast<std::size_t>(paramb.spin_basis_size + 1), edges,
       descriptor_gradient + static_cast<std::size_t>(atom) * annmb.dim + paramb.struct_dim,
       scratch, center_spin_gradient);
     for (int d = 0; d < 3; ++d) {
@@ -5751,7 +5725,7 @@ bool compute_spin_lammps_centers(
     thread_batch8.resize(static_cast<std::size_t>(worker_slots));
   }
   const double* path_weights =
-    annmb.c_spin + paramb.num_types_sq * static_cast<std::size_t>(paramb.spin_compress) * static_cast<std::size_t>(paramb.spin_basis_size + 1);
+    annmb.c_spin + paramb.num_types_sq * static_cast<std::size_t>(paramb.spin_n_max + 1) * static_cast<std::size_t>(paramb.spin_basis_size + 1);
   const bool has_spin_walls = !spin_walls.empty();
   const bool use_precomputed_cutoffs = !paramb.spin_cutoff_sq_pair.empty();
   const int num_types = static_cast<int>(paramb.num_types);
@@ -6615,7 +6589,7 @@ void NEP::init_from_file(const std::string& potential_filename, const bool is_ra
         for (std::size_t t = 0; t < paramb.num_types; ++t)
           spin_baseline[t] = get_double_from_token(values[t+1], __FILE__, __LINE__);
       } else if (key == "spin_basis_size") paramb.spin_basis_size = integer();
-      else if (key == "spin_compress") paramb.spin_compress = integer();
+      else if (key == "spin_n_max") paramb.spin_n_max = integer();
       else if (key == "spin_l_max") paramb.spin_l_max = integer();
       else if (key == "spin_order") paramb.spin_order = integer();
       else if (key == "spin_soc") paramb.spin_soc = integer();
@@ -6786,10 +6760,10 @@ void NEP::init_from_file(const std::string& potential_filename, const bool is_ra
   }
   paramb.struct_dim = (paramb.n_max_radial + 1) + paramb.dim_angular;
   paramb.spin_dim = paramb.spin_mode ? nep_adapters::spin_density::Layout(
-    paramb.spin_compress, paramb.spin_l_max, paramb.spin_order, paramb.spin_soc).dimension : 0;
+    paramb.spin_n_max + 1, paramb.spin_l_max, paramb.spin_order, paramb.spin_soc).dimension : 0;
   paramb.spin_parameter_count = paramb.spin_mode ? nep_adapters::spin_density::Layout(
-    paramb.spin_compress, paramb.spin_l_max, paramb.spin_order, paramb.spin_soc)
-    .independent_parameter_count(paramb.num_types, paramb.spin_basis_size + 1) : 0;
+    paramb.spin_n_max + 1, paramb.spin_l_max, paramb.spin_order, paramb.spin_soc)
+    .parameter_count(paramb.num_types, paramb.spin_basis_size + 1) : 0;
   annmb.dim = paramb.struct_dim + paramb.spin_dim;
 
   // calculated parameters:
@@ -6831,7 +6805,7 @@ void NEP::init_from_file(const std::string& potential_filename, const bool is_ra
   cache_descriptor_coefficients(paramb, annmb);
   if (paramb.spin_mode > 0) {
     spin_layout = std::make_shared<nep_adapters::spin_density::Layout>(
-      paramb.spin_compress, paramb.spin_l_max, paramb.spin_order, paramb.spin_soc);
+      paramb.spin_n_max + 1, paramb.spin_l_max, paramb.spin_order, paramb.spin_soc);
   }
   for (int d = 0; d < annmb.dim; ++d) {
     tokens = get_tokens(input);
@@ -8740,7 +8714,7 @@ void NEP::compute_for_lammps(
 
   if (!spin_layout) {
     spin_layout = std::make_shared<nep_adapters::spin_density::Layout>(
-      paramb.spin_compress, paramb.spin_l_max, paramb.spin_order, paramb.spin_soc);
+      paramb.spin_n_max + 1, paramb.spin_l_max, paramb.spin_order, paramb.spin_soc);
   }
 
   int atom_capacity = center_capacity;

@@ -218,7 +218,7 @@ int main() {
 
   auto density = protocol;
   density.spin_mode = 1;
-  density.spin_compress = 3;
+  density.spin_n_max = 2;
   density.spin_basis_size = density.basis_size_angular;
   density.spin_l_max = 2;
   density.spin_order = 2;
