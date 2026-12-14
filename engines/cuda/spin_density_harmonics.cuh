@@ -3,10 +3,16 @@
 
 namespace nep_adapters::spin_density {
 
+// A spin rank l follows the lower ranks of the same degree. The gap grows by
+// the number of homogeneous monomials of degree l-2 at each new rank.
+__host__ __device__ constexpr int spin_rank_padding(int l) {
+  return (l - 1) * l * (l + 1) / 6;
+}
+
 // Closed-form e3nn component-normalized real solid harmonics for l <= 4.
 // Exact match to the monomial table in engines/common/spin_density_tables.hpp.
 template<int MaxL>
-__device__ __forceinline__ void spherical_values_fast(const float* x, float* y_val) {
+__device__ __forceinline__ void spherical_values_fast(const float* x, float* y_val, bool spin = false) {
   static_assert(MaxL >= 0 && MaxL <= 4);
   const float ux = x[0], uy = x[1], uz = x[2];
   y_val[0] = 1.0f;
@@ -17,6 +23,7 @@ __device__ __forceinline__ void spherical_values_fast(const float* x, float* y_v
     y_val[3] = c1 * uz;
   }
   if constexpr (MaxL >= 2) {
+    if (spin) y_val += spin_rank_padding(2) - spin_rank_padding(1);
     const float x2 = ux * ux, y2 = uy * uy, z2 = uz * uz;
     const float r2xz = x2 + z2;
     constexpr float c2a = 3.8729833462074170f;
@@ -29,6 +36,7 @@ __device__ __forceinline__ void spherical_values_fast(const float* x, float* y_v
     y_val[7] = c2a * uy * uz;
     y_val[8] = c2d * (z2 - x2);
     if constexpr (MaxL >= 3) {
+      if (spin) y_val += spin_rank_padding(3) - spin_rank_padding(2);
       constexpr float c3a = 6.2749501990055663f;
       constexpr float c3b = 2.0916500663351880f;
       constexpr float c3c = 10.246950765959587f;
@@ -46,6 +54,7 @@ __device__ __forceinline__ void spherical_values_fast(const float* x, float* y_v
       y_val[14] = c3h * uy * (z2 - x2);
       y_val[15] = c3b * z3 - c3a * x2 * uz;
       if constexpr (MaxL >= 4) {
+        if (spin) y_val += spin_rank_padding(4) - spin_rank_padding(3);
         constexpr float c4a = 8.8741196746494264f;
         constexpr float c4b = 18.824850597016678f;
         constexpr float c4c = 6.2749501990055663f;
@@ -73,7 +82,7 @@ __device__ __forceinline__ void spherical_values_fast(const float* x, float* y_v
 }
 
 template<int MaxL, class ValueT>
-__device__ __forceinline__ void spherical_with_deriv_fast(const float* x, ValueT* y) {
+__device__ __forceinline__ void spherical_with_deriv_fast(const float* x, ValueT* y, bool spin = false) {
   static_assert(MaxL >= 0 && MaxL <= 4);
   const float ux = x[0], uy = x[1], uz = x[2];
   y[0] = {1.0f, {0.0f, 0.0f, 0.0f}};
@@ -84,6 +93,7 @@ __device__ __forceinline__ void spherical_with_deriv_fast(const float* x, ValueT
     y[3] = {c1 * uz, {0.0f, 0.0f, c1}};
   }
   if constexpr (MaxL >= 2) {
+    if (spin) y += spin_rank_padding(2) - spin_rank_padding(1);
     const float x2 = ux * ux, y2 = uy * uy, z2 = uz * uz;
     const float r2xz = x2 + z2;
     constexpr float c2a = 3.8729833462074170f;
@@ -96,6 +106,7 @@ __device__ __forceinline__ void spherical_with_deriv_fast(const float* x, ValueT
     y[7] = {c2a * uy * uz, {0.0f, c2a * uz, c2a * uy}};
     y[8] = {c2d * (z2 - x2), {-2.0f * c2d * ux, 0.0f, 2.0f * c2d * uz}};
     if constexpr (MaxL >= 3) {
+      if (spin) y += spin_rank_padding(3) - spin_rank_padding(2);
       constexpr float c3a = 6.2749501990055663f;
       constexpr float c3b = 2.0916500663351880f;
       constexpr float c3c = 10.246950765959587f;
@@ -120,6 +131,7 @@ __device__ __forceinline__ void spherical_with_deriv_fast(const float* x, ValueT
       y[15] = {c3b * z3 - c3a * x2 * uz,
                {-2.0f * c3a * xz, 0.0f, 3.0f * c3b * z2 - c3a * x2}};
       if constexpr (MaxL >= 4) {
+        if (spin) y += spin_rank_padding(4) - spin_rank_padding(3);
         constexpr float c4a = 8.8741196746494264f;
         constexpr float c4b = 18.824850597016678f;
         constexpr float c4c = 6.2749501990055663f;
