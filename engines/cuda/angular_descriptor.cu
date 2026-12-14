@@ -270,7 +270,16 @@ __device__ __forceinline__ void flush_radial_type_run(
   }
 }
 
-template <bool HasAngular, int MaxL>
+constexpr int kSubwarpEdges = 4;
+constexpr int kSubwarpAtomsPerWarp = 8;
+
+__device__ __forceinline__ float subwarp4_sum(unsigned mask, float val) {
+  val += __shfl_down_sync(mask, val, 16);
+  val += __shfl_down_sync(mask, val, 8);
+  return val;
+}
+
+template <bool HasAngular, int MaxL, int Lanes>
 __device__ __forceinline__ void build_structural_descriptor_core(
     int atom,
     int atom_stride,
@@ -413,6 +422,7 @@ __device__ __forceinline__ void build_structural_descriptor_core(
   const int angular_basis_count =
       (n_max_angular + 1) * (basis_size_angular + 1);
   const int angular_count = nn_angular[atom];
+  const int edge_lane = (threadIdx.x % 32) / (32 / Lanes);
   const int angular_order_count = n_max_angular + 1;
   constexpr int AngularComponents = MaxL * (MaxL + 2);
   constexpr int AngularOrderTile = MaxL <= 4 ? 3 : 2;
@@ -435,16 +445,16 @@ __device__ __forceinline__ void build_structural_descriptor_core(
     // Overlap the next indirect type lookup with the current edge's harmonics.
     int next_neighbor = 0;
     int next_type = 0;
-    if (MaxL > 4 && angular_count > 0) {
-      next_neighbor = nl_angular[atom];
+    if (MaxL > 4 && edge_lane < angular_count) {
+      next_neighbor = nl_angular[atom + edge_lane * atom_stride];
       next_type = types[next_neighbor];
     }
-    for (int slot = 0; slot < angular_count; ++slot) {
+    for (int slot = edge_lane; slot < angular_count; slot += Lanes) {
       const int offset = atom + atom_stride * slot;
       const int neighbor = MaxL > 4 ? next_neighbor : nl_angular[offset];
       const int type2 = MaxL > 4 ? next_type : types[neighbor];
-      if (MaxL > 4 && slot + 1 < angular_count) {
-        next_neighbor = nl_angular[offset + atom_stride];
+      if (MaxL > 4 && slot + Lanes < angular_count) {
+        next_neighbor = nl_angular[offset + Lanes * atom_stride];
         next_type = types[next_neighbor];
       }
       const int type_pair = type1 * num_types + type2;
@@ -628,6 +638,16 @@ __device__ __forceinline__ void build_structural_descriptor_core(
         continue;
       }
       const int n = n_base + tile;
+      if constexpr (Lanes == kSubwarpEdges) {
+        const unsigned group = 0x01010101u << (threadIdx.x % kSubwarpAtomsPerWarp);
+#pragma unroll
+        for (int abc = 0; abc < AngularComponents; ++abc) {
+          s[tile][abc] = subwarp4_sum(group, s[tile][abc]);
+        }
+        if (edge_lane != 0) {
+          continue;
+        }
+      }
       const float* s_order = s[tile];
 #pragma unroll
       for (int abc = 0; abc < AngularComponents; ++abc) {
@@ -794,7 +814,7 @@ __device__ __forceinline__ void build_structural_descriptor_core(
   }
 }
 
-template <bool Batched, bool HasAngular, int MaxL>
+template <bool Batched, bool HasAngular, int MaxL, int Lanes>
 __global__ void build_descriptor_core_from_positions(
     int atom_count,
     int atom_stride,
@@ -833,7 +853,11 @@ __global__ void build_descriptor_core_from_positions(
     const float* __restrict__ descriptor_coefficients,
     float* __restrict__ sum_fxyz,
     float* __restrict__ descriptors) {
-  const int atom = blockIdx.x * blockDim.x + threadIdx.x;
+  const int thread = blockIdx.x * blockDim.x + threadIdx.x;
+  static_assert(Lanes == 1 || Lanes == kSubwarpEdges);
+  // Adjacent lanes read adjacent atoms from each neighbor slot.
+  constexpr int atoms_per_warp = 32 / Lanes;
+  const int atom = (thread / 32) * atoms_per_warp + thread % atoms_per_warp;
   if (atom >= atom_count) {
     return;
   }
@@ -850,7 +874,7 @@ __global__ void build_descriptor_core_from_positions(
         pbc_flags3);
   }
 
-  build_structural_descriptor_core<HasAngular, MaxL>(
+  build_structural_descriptor_core<HasAngular, MaxL, Lanes>(
       atom,
       atom_stride,
       descriptor_dim,
@@ -886,8 +910,6 @@ __global__ void build_descriptor_core_from_positions(
       descriptors);
 }
 
-constexpr int kSubwarpEdges = 4;
-constexpr int kSubwarpAtomsPerWarp = 8;
 constexpr int kSubwarpWarpsPerBlock = 2;
 constexpr int kSubwarpBlockSize = kSubwarpWarpsPerBlock * 32;
 constexpr int kSubwarpAtomsPerBlock =
@@ -895,12 +917,6 @@ constexpr int kSubwarpAtomsPerBlock =
 constexpr int kSubwarpOrderTile = 5;
 constexpr int kSubwarpMaxRadialN = 9;
 constexpr int kSubwarpMaxRadialBasis = 13;
-
-__device__ __forceinline__ float subwarp4_sum(unsigned mask, float val) {
-  val += __shfl_down_sync(mask, val, 16);
-  val += __shfl_down_sync(mask, val, 8);
-  return val;
-}
 
 __device__ __forceinline__ void eval_harmonics_lane4(
     int edge_lane,
@@ -1559,12 +1575,16 @@ void build_descriptor_core_from_positions_on_device(
   constexpr int threads = kPreferredDescriptorBlockSize;
   const int blocks = (atom_count + threads - 1) / threads;
   if (blocks > 0) {
-    const auto launch = [&](auto batched_tag, auto has_angular_tag, auto max_l_tag) {
+    const auto launch = [&](auto batched_tag, auto has_angular_tag, auto max_l_tag,
+                            auto lanes_tag) {
       constexpr bool kBatched = decltype(batched_tag)::value;
       constexpr bool kHasAngular = decltype(has_angular_tag)::value;
       constexpr int kMaxL = decltype(max_l_tag)::value;
-      build_descriptor_core_from_positions<kBatched, kHasAngular, kMaxL>
-          <<<blocks, threads, 0, stream>>>(
+      constexpr int lanes = decltype(lanes_tag)::value;
+      constexpr int centers = threads / lanes;
+      const int grid = (atom_count + centers - 1) / centers;
+      build_descriptor_core_from_positions<kBatched, kHasAngular, kMaxL, lanes>
+          <<<grid, threads, 0, stream>>>(
           atom_count,
           static_cast<int>(workspace_view.atom_capacity),
           protocol.descriptor_dim,
@@ -1604,30 +1624,44 @@ void build_descriptor_core_from_positions_on_device(
           workspace_view.descriptors);
     };
 
+    constexpr auto single = std::integral_constant<int, 1>{};
     const auto launch_for_topology = [&](auto batched_tag) {
       // Keep the radial pass independent of the large L >= 5 accumulator arrays.
       if (!has_angular || protocol.body_channels.l_max_3body > 4) {
-        launch(batched_tag, std::false_type{}, std::integral_constant<int, 4>{});
+        launch(batched_tag, std::false_type{}, std::integral_constant<int, 4>{}, single);
         if (!has_angular) {
           return;
         }
         check_cuda(cudaGetLastError(), "build radial descriptor kernel launch failed");
       }
+      const auto launch_extended = [&](auto order) {
+        // Split the neighbor sum only when one thread per atom leaves SMs idle.
+        int device, sm_count;
+        check_cuda(cudaGetDevice(&device), "get descriptor device");
+        check_cuda(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device),
+                   "get descriptor SM count");
+        if (blocks < sm_count) {
+          launch(batched_tag, std::true_type{}, order,
+                 std::integral_constant<int, kSubwarpEdges>{});
+        } else {
+          launch(batched_tag, std::true_type{}, order, single);
+        }
+      };
       switch (protocol.body_channels.l_max_3body) {
         case 5:
-          launch(batched_tag, std::true_type{}, std::integral_constant<int, 5>{});
+          launch_extended(std::integral_constant<int, 5>{});
           break;
         case 6:
-          launch(batched_tag, std::true_type{}, std::integral_constant<int, 6>{});
+          launch_extended(std::integral_constant<int, 6>{});
           break;
         case 7:
-          launch(batched_tag, std::true_type{}, std::integral_constant<int, 7>{});
+          launch_extended(std::integral_constant<int, 7>{});
           break;
         case 8:
-          launch(batched_tag, std::true_type{}, std::integral_constant<int, 8>{});
+          launch_extended(std::integral_constant<int, 8>{});
           break;
         default:
-          launch(batched_tag, std::true_type{}, std::integral_constant<int, 4>{});
+          launch(batched_tag, std::true_type{}, std::integral_constant<int, 4>{}, single);
       }
     };
     if (topology == DescriptorCoreTopology::batched_multi_box) {
