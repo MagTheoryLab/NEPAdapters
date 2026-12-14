@@ -248,7 +248,8 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
 
   // General L>=2 warp-cooperative path (L=4 any order, or L=2,3 with S>=3, any channels, SOC/NoSOC).
   if constexpr (Layout::tile == 1 && Layout::harmonic_capacity >= 9) {
-    constexpr int max_channels = 9;  // spin_n_max <= 8 in supports_cuda_spin_shape
+    // NVCC/MSVC needs template constants outside the lambda capture.
+    static constexpr int max_channels = 9;  // spin_n_max <= 8 in supports_cuda_spin_shape
     if (!backward) {
       if (layout.channels == 1) {
         constexpr int kBlock = 128;
@@ -261,7 +262,7 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
             m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.descriptors,
             m.spin_coop_index, m.spin_fwd_terms, m.spin_forward);
       } else {
-        constexpr int kMaxChunk = 2;
+        static constexpr int kMaxChunk = 2;
         const int num_chunks = (layout.channels + kMaxChunk - 1) / kMaxChunk;
         constexpr int max_groups = (max_channels + kMaxChunk - 1) / kMaxChunk;
         dispatch_channel_groups<max_groups>(num_chunks, [&](auto group_count) {
@@ -281,7 +282,7 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
       check_launch();
     } else {
       const auto launch_chunk = [&](auto width, int first, int chunks) {
-        constexpr int kMaxChunk = decltype(width)::value;
+        static constexpr int kMaxChunk = decltype(width)::value;
         constexpr int max_groups = kMaxChunk == 1 ? 1 : max_channels / kMaxChunk;
         // In the V100 sweep, sharing between just two warps paid off only
         // for small density matrices (up to 2 KiB per channel).

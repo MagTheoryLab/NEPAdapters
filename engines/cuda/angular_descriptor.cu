@@ -1572,7 +1572,7 @@ void build_descriptor_core_from_positions_on_device(
     return;
   }
 
-  constexpr int threads = kPreferredDescriptorBlockSize;
+  static constexpr int threads = kPreferredDescriptorBlockSize;
   const int blocks = (atom_count + threads - 1) / threads;
   if (blocks > 0) {
     const auto launch = [&](auto batched_tag, auto has_angular_tag, auto max_l_tag,
