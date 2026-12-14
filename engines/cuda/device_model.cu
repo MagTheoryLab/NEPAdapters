@@ -109,7 +109,9 @@ DeviceModel::DeviceModel(const HostModelParameters& host) {
       const int lanes = spin_density::md_force_lanes(layout.lmax,layout.order);
       const bool wide = spin_density::md_wide(layout.lmax,layout.order,host.protocol.spin_soc);
       const bool forward_projected = spin_density::md_warp_density(harmonics,layout.spin_components);
-      const bool paired = spin_density::md_paired(layout,host.protocol.spin_soc);
+      const bool pair_soc = layout.soc && (layout.lmax == 4 ||
+          (layout.lmax == 3 && layout.order > 2));
+      const bool paired = pair_soc || spin_density::md_paired(layout,host.protocol.spin_soc);
       const std::size_t spin_radial_count =
           static_cast<std::size_t>(host.protocol.num_types) *
           static_cast<std::size_t>(host.protocol.num_types) *
@@ -118,16 +120,18 @@ DeviceModel::DeviceModel(const HostModelParameters& host) {
       const float* weights = host.spin_parameters.data() + spin_radial_count;
       std::size_t forward_rows = 0, forward_terms = 0, transpose_rows = 0;
       std::size_t transpose_terms = 0, transpose_neighbors = 0;
+      std::size_t forward_neighbors = 0;
       if (forward_projected) {
-        const spin_density::SpinProjection forward(layout,weights,false);
+        const spin_density::SpinProjection forward(layout,weights,false,pair_soc);
         forward_rows = append(forward.rows.data(),forward.rows.size());
         forward_terms = append(forward.packed.data(),forward.packed.size());
+        forward_neighbors = append(forward.neighbor_weights.data(),forward.neighbor_weights.size());
       }
       const bool has_transpose = paired || lanes == spin_density::SpinProjection::width;
       bool single_term_rows = false;
       if (has_transpose) {
         const spin_density::SpinProjection transpose(layout,weights,true,paired);
-        single_term_rows = paired && std::all_of(transpose.rows.begin(),transpose.rows.end(),
+        single_term_rows = !pair_soc && paired && std::all_of(transpose.rows.begin(),transpose.rows.end(),
           [](const spin_density::ProjectionRow& row) { return row.count == 1; });
         if (!single_term_rows)
           transpose_rows = append(transpose.rows.data(),transpose.rows.size());
@@ -225,7 +229,8 @@ DeviceModel::DeviceModel(const HostModelParameters& host) {
         reinterpret_cast<const spin_density::CompactTerm*>(base + ft);
       if (forward_projected)
         view_.spin_forward = {reinterpret_cast<const spin_density::ProjectionRow*>(base+forward_rows),
-          reinterpret_cast<const spin_density::ProjectionTerm*>(base+forward_terms), nullptr};
+          reinterpret_cast<const spin_density::ProjectionTerm*>(base+forward_terms),
+          pair_soc ? reinterpret_cast<const float*>(base+forward_neighbors) : nullptr};
       if (has_transpose)
         view_.spin_transpose = {
           single_term_rows ? nullptr : reinterpret_cast<const spin_density::ProjectionRow*>(base+transpose_rows),

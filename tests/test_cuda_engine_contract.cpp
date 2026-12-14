@@ -6,6 +6,7 @@
 #include "device_model.hpp"
 #include "device_workspace.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +15,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #ifndef NEP_ADAPTERS_CUDA_TEST_MODEL_PATH
@@ -85,6 +87,39 @@ bool protocol_case_unsupported(
     return false;
   }
   return false;
+}
+
+bool paired_projection_matches_terms(const nep_adapters::spin_density::Layout& layout) {
+  using nep_adapters::spin_density::SpinProjection;
+  // Distinct path weights expose mismatches even when several CG terms share one output.
+  std::vector<float> weights(layout.path_count * layout.channels);
+  for (size_t i = 0; i < weights.size(); ++i) weights[i] = static_cast<float>(i + 1);
+  const int channel = layout.channels - 1;
+  using Entry = std::tuple<int, int, int, bool, float>;
+  std::vector<Entry> expected;
+  for (const auto& t : layout.terms)
+    expected.emplace_back(t.output, t.geometry, t.spin, t.neighbor,
+                          t.coefficient * weights[t.path * layout.channels + channel]);
+  std::sort(expected.begin(), expected.end());
+  for (bool transpose : {false, true}) {
+    const SpinProjection projection(layout, weights.data(), transpose, true);
+    std::vector<Entry> actual;
+    for (const auto& row : projection.rows) {
+      for (int k = 0; k < row.count; ++k) {
+        const int i = row.begin + (k * layout.channels + channel) * SpinProjection::width;
+        const auto& t = projection.packed[i];
+        const int output = transpose ? t.input : row.output;
+        const int geometry = transpose ? row.output / layout.spin_components : t.input;
+        const int spin = transpose ? row.output % layout.spin_components : t.center_spin;
+        actual.emplace_back(output, geometry, spin, false, t.weight);
+        if (projection.neighbor_weights[i] != 0.0f)
+          actual.emplace_back(output, geometry, spin, true, projection.neighbor_weights[i]);
+      }
+    }
+    std::sort(actual.begin(), actual.end());
+    if (actual != expected) return false;
+  }
+  return true;
 }
 
 }  // namespace
@@ -234,6 +269,7 @@ int main() {
     for (int order = 1; order <= 4; ++order) {
       for (int soc : {0, 1}) {
         const nep_adapters::spin_density::Layout layout(3, l, order, soc);
+        if (soc && !paired_projection_matches_terms(layout)) return EXIT_FAILURE;
         std::vector<bool> seen((l + 1) * (l + 1));
         for (const auto& term : layout.terms) {
           if (term.neighbor) continue;

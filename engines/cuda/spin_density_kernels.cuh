@@ -4,6 +4,7 @@
 #include "../common/spin_density_layout.hpp"
 #include "simulation_box_device.cuh"
 #include "spin_density_harmonics.cuh"
+#include "spin_md_projection.hpp"
 
 namespace nep_adapters::spin_density {
 __device__ __forceinline__ void find_fc_and_fcp(
@@ -1250,7 +1251,7 @@ static __global__ void forces_components(
   double* force, double* mforce, double* virial, int virial_mode,
   float* virial_float, float* transfer,
   const int* __restrict__ reverse_index,
-  const CompactTerm* __restrict__ rev_terms, bool soc) {
+  const CompactTerm* __restrict__ rev_terms, bool soc, ProjectionView transpose) {
   constexpr int width = 32, groups = BlockSize / width;
   constexpr int harmonics = Layout::harmonic_capacity, spin_capacity = Layout::spin_capacity;
   constexpr int kMaxL = harmonics_to_max_l<harmonics>();
@@ -1261,13 +1262,18 @@ static __global__ void forces_components(
       "spin harmonic buffer too small for kMaxSpinL");
   constexpr int B = 16;
   constexpr int E = 4;
-  constexpr bool kSharedPull = (MaxChunk > 1 && Layout::component_capacity <= 128);
+  // At L=2 the compact term list is cheaper to traverse once for all channels.
+  constexpr bool kSharedPull = kMaxL == 2;
   constexpr int kPullSlots = kSharedPull ? MaxChunk : 1;
+  // The wide, uncontracted component layout is used only without SOC.
+  constexpr bool can_pair = !kSharedPull &&
+      Layout::component_capacity != static_cast<int>(WideLayout::component_capacity);
   struct State {
     float density[MaxChunk][spin_capacity][harmonics];
     union {
       struct {
         Value center[spin_capacity];
+        float projected[can_pair ? spin_capacity : 1][harmonics];
         float pull[kPullSlots][Layout::component_capacity];
       } setup;
       struct {
@@ -1323,10 +1329,9 @@ static __global__ void forces_components(
   const int nb_start = reverse_index[geometry_count];
   const int nb_end = reverse_index[geometry_count + v.spin_components];
 
-  // NoSOC has one neighbor term per nonconstant (spin, geometry) entry.
-  // SOC couples multiple outputs to each entry and needs a cleared accumulator.
-  const int clear_count = soc ? v.spin_components * geometry_count : 0;
   if constexpr (kSharedPull) {
+    // Only the compact SOC scatter has multiple writers per density entry.
+    const int clear_count = soc ? v.spin_components * geometry_count : 0;
     for (int ck = 0; ck < MaxChunk; ++ck) {
       const int c = c_base + ck;
       for (int k = 0; k < v.sector_count; ++k) {
@@ -1411,40 +1416,66 @@ static __global__ void forces_components(
         if (lane == 0 && sector.scalar_column >= 0)
           state.setup.pull[0][sector.offset] += fp[(structural_dim + sector.scalar_column + c) * n + i];
       }
-      for (int idx = lane; idx < clear_count; idx += width) {
-        state.density[ck][idx / geometry_count][idx % geometry_count] = 0.0f;
-      }
       __syncwarp(mask);
-      if (lane < geometry_count) {
-        float cv = 0.0f, cg0 = 0.0f, cg1 = 0.0f, cg2 = 0.0f;
-        for (int k = center_begin; k < center_end; ++k) {
+      if (can_pair && soc) {
+        // Both sites share the same CG matrix. Reduce each transposed row once for both.
+        for (int r = lane; r < geometry_count * v.spin_components; r += width) {
+          const ProjectionRow row = transpose.rows[r];
+          float local = 0.0f, neighbor = 0.0f;
+          for (int k = 0; k < row.count; ++k) {
+            const int index = row.begin + (k * v.channels + c) * width;
+            const ProjectionTerm term = transpose.terms[index];
+            const float adjoint = state.setup.pull[0][term.input];
+            local += adjoint * term.weight;
+            neighbor += adjoint * transpose.neighbor_weights[index];
+          }
+          const int geom = row.output / v.spin_components;
+          const int spin = row.output % v.spin_components;
+          state.setup.projected[spin][geom] = local;
+          state.density[ck][spin][geom] = neighbor;
+        }
+        __syncwarp(mask);
+        if (lane < geometry_count) {
+          const int count = center_active ? v.spin_components : 1;
+          for (int a = 0; a < count; ++a) {
+            const float adjoint = state.setup.projected[a][lane];
+            const Value cs = state.setup.center[a];
+            center_value[ck] += adjoint * cs.value;
+            for (int d = 0; d < 3; ++d)
+              center_gradient[ck][d] += adjoint * cs.derivative[d];
+          }
+        }
+      } else {
+        if (lane < geometry_count) {
+          float cv = 0.0f, cg0 = 0.0f, cg1 = 0.0f, cg2 = 0.0f;
+          for (int k = center_begin; k < center_end; ++k) {
+            const CompactTerm ct = rev_terms[k];
+            const int spin = static_cast<int>((ct.packed >> 5) & 0x3fu);
+            const int out = static_cast<int>((ct.packed >> 12) & 0x3ffu);
+            const int path = static_cast<int>((ct.packed >> 22) & 0x3ffu);
+            const float adjoint = state.setup.pull[0][out] *
+                weights[path * v.channels + c] * ct.coefficient;
+            const Value cs = state.setup.center[spin];
+            cv += adjoint * cs.value;
+            cg0 += adjoint * cs.derivative[0];
+            cg1 += adjoint * cs.derivative[1];
+            cg2 += adjoint * cs.derivative[2];
+          }
+          center_value[ck] = cv;
+          center_gradient[ck][0] = cg0;
+          center_gradient[ck][1] = cg1;
+          center_gradient[ck][2] = cg2;
+        }
+        for (int k = nb_start + lane; k < nb_end; k += width) {
           const CompactTerm ct = rev_terms[k];
+          const int geom = static_cast<int>(ct.packed & 0x1fu);
           const int spin = static_cast<int>((ct.packed >> 5) & 0x3fu);
           const int out = static_cast<int>((ct.packed >> 12) & 0x3ffu);
           const int path = static_cast<int>((ct.packed >> 22) & 0x3ffu);
           const float adjoint = state.setup.pull[0][out] *
               weights[path * v.channels + c] * ct.coefficient;
-          const Value cs = state.setup.center[spin];
-          cv += adjoint * cs.value;
-          cg0 += adjoint * cs.derivative[0];
-          cg1 += adjoint * cs.derivative[1];
-          cg2 += adjoint * cs.derivative[2];
+          state.density[ck][spin][geom] = adjoint;
         }
-        center_value[ck] = cv;
-        center_gradient[ck][0] = cg0;
-        center_gradient[ck][1] = cg1;
-        center_gradient[ck][2] = cg2;
-      }
-      for (int k = nb_start + lane; k < nb_end; k += width) {
-        const CompactTerm ct = rev_terms[k];
-        const int geom = static_cast<int>(ct.packed & 0x1fu);
-        const int spin = static_cast<int>((ct.packed >> 5) & 0x3fu);
-        const int out = static_cast<int>((ct.packed >> 12) & 0x3ffu);
-        const int path = static_cast<int>((ct.packed >> 22) & 0x3ffu);
-        const float adjoint = state.setup.pull[0][out] *
-            weights[path * v.channels + c] * ct.coefficient;
-        if (soc) atomicAdd(&state.density[ck][spin][geom], adjoint);
-        else state.density[ck][spin][geom] = adjoint;
       }
       if (lane == 0 && center_active) {
         for (int k = 0; k < v.center_count; ++k) {
@@ -1470,7 +1501,6 @@ static __global__ void forces_components(
       __syncwarp(mask);
     }
   }
-
   double center_force[3] = {}, center_virial[CenterVirial ? 9 : 1] = {};
   const bool need_tensor = CenterVirial || virial_mode >= 2 || transfer != nullptr;
 
@@ -3204,7 +3234,7 @@ static __global__ void descriptors_components_fast(
   const float* __restrict__ cutoffs, const float* __restrict__ angular,
   const float* __restrict__ parameters, float* moments, float* q,
   const int* __restrict__ coop_index,
-  const CompactTerm* __restrict__ fwd_terms) {
+  const CompactTerm* __restrict__ fwd_terms, ProjectionView projection) {
   constexpr int width = 32, groups = BlockSize / width;
   constexpr int G = Layout::harmonic_capacity;
   constexpr int P = Layout::spin_capacity;
@@ -3369,20 +3399,35 @@ static __global__ void descriptors_components_fast(
       }
     }
     __syncwarp(mask);
-    for (int m = lane; m < v.components; m += width) {
-      float acc = 0.0f;
-      for (int k = fwd_offsets[m]; k < fwd_offsets[m + 1]; ++k) {
-        const CompactTerm ct = fwd_terms[k];
-        const int geom = static_cast<int>(ct.packed & 0x1fu);
-        const int spin = static_cast<int>((ct.packed >> 5) & 0x3fu);
-        const int nb = static_cast<int>((ct.packed >> 11) & 0x1u);
-        const int path = static_cast<int>((ct.packed >> 22) & 0x3ffu);
-        const float product = nb
-            ? state.out.density[spin][geom]
-            : state.out.density[0][geom] * state.out.phi_i[spin];
-        acc += weights[path * v.channels + c] * ct.coefficient * product;
+    if (kMaxL > 2 && projection.neighbor_weights) {
+      for (int r = lane; r < v.components; r += width) {
+        const ProjectionRow row = projection.rows[r];
+        float acc = 0.0f;
+        for (int k = 0; k < row.count; ++k) {
+          const int index = row.begin + (k * v.channels + c) * width;
+          const ProjectionTerm t = projection.terms[index];
+          const float local = state.out.density[0][t.input] * state.out.phi_i[t.center_spin];
+          acc += t.weight * local;
+          acc += projection.neighbor_weights[index] * state.out.density[t.center_spin][t.input];
+        }
+        state.out.h[row.output] = acc;
       }
-      state.out.h[m] = acc;
+    } else {
+      for (int m = lane; m < v.components; m += width) {
+        float acc = 0.0f;
+        for (int k = fwd_offsets[m]; k < fwd_offsets[m + 1]; ++k) {
+          const CompactTerm ct = fwd_terms[k];
+          const int geom = static_cast<int>(ct.packed & 0x1fu);
+          const int spin = static_cast<int>((ct.packed >> 5) & 0x3fu);
+          const int nb = static_cast<int>((ct.packed >> 11) & 0x1u);
+          const int path = static_cast<int>((ct.packed >> 22) & 0x3ffu);
+          const float product = nb
+              ? state.out.density[spin][geom]
+              : state.out.density[0][geom] * state.out.phi_i[spin];
+          acc += weights[path * v.channels + c] * ct.coefficient * product;
+        }
+        state.out.h[m] = acc;
+      }
     }
     __syncwarp(mask);
     if (lane == 0) {

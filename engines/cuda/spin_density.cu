@@ -243,7 +243,7 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
             w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
             w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
             m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.descriptors,
-            m.spin_coop_index, m.spin_fwd_terms);
+            m.spin_coop_index, m.spin_fwd_terms, m.spin_forward);
       } else {
         constexpr int kMaxChunk = 2;
         constexpr int kBlock = 64;
@@ -255,7 +255,7 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
             w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
             w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
             m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.descriptors,
-            m.spin_coop_index, m.spin_fwd_terms);
+            m.spin_coop_index, m.spin_fwd_terms, m.spin_forward);
       }
       check_launch();
     } else {
@@ -270,7 +270,8 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
             w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
             m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.fp,
             w.force_soa3, w.mforce_soa3, w.virial_soa9, mode, w.per_atom_virial_float_soa9,
-            transfer ? w.spin_transfer_soa9 : nullptr, m.spin_coop_index, m.spin_rev_terms, p.spin_soc != 0);
+            transfer ? w.spin_transfer_soa9 : nullptr, m.spin_coop_index, m.spin_rev_terms,
+            p.spin_soc != 0, m.spin_transpose);
         check_launch();
       };
       // Prefer a single launch of full channel groups. Mix widths only to avoid a partial group.
