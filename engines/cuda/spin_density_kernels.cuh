@@ -1,5 +1,6 @@
 /* Adapted from GPUMD c516 cd6ed6b9. SPDX-License-Identifier: LGPL-3.0-or-later */
 #pragma once
+#include <type_traits>
 #include "../common/spin_density_layout.hpp"
 #include "simulation_box_device.cuh"
 #include "spin_density_harmonics.cuh"
@@ -269,42 +270,38 @@ __device__ __forceinline__ void primitives_values_only(Layout v, const float* s,
   }
 }
 
-template<class Layout>
-__device__ __forceinline__ void expand_primitives_values_inplace(
-    Layout v, const float* s, float* phi) {
+template<class Layout, class T>
+__device__ __forceinline__ void expand_primitives_inplace(Layout v, const float* s, T* phi) {
+  constexpr int max_l = harmonics_to_max_l<Layout::harmonic_capacity>();
+  constexpr int max_degree = Layout::spin_capacity <= 10 ? 2 : 4;
   const float s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
-  for (int p = v.primitive_count - 1; p >= 0; --p) {
-    const Primitive label = v.primitive(p);
-    const int exponent = (label.degree - label.l) / 2;
-    const int src_base = label.l * label.l;
-    if (label.offset == src_base && exponent == 0) continue;
-    const float factor = power(s2, exponent);
-    for (int m = 2 * label.l; m >= 0; --m) {
-      phi[label.offset + m] = factor * phi[src_base + m];
-    }
-  }
-}
-
-template<class Layout>
-__device__ __forceinline__ void expand_primitives_deriv_inplace(
-    Layout v, const float* s, Value* phi) {
-  const float s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
-  for (int p = v.primitive_count - 1; p >= 0; --p) {
-    const Primitive label = v.primitive(p);
-    const int exponent = (label.degree - label.l) / 2;
-    const int src_base = label.l * label.l;
-    if (label.offset == src_base && exponent == 0) continue;
-    const float factor = power(s2, exponent);
-    const float grad_factor =
-        exponent ? 2.0f * exponent * power(s2, exponent - 1) : 0.0f;
-    for (int m = 2 * label.l; m >= 0; --m) {
-      const Value h = phi[src_base + m];
-      Value out;
-      out.value = factor * h.value;
-      out.derivative[0] = factor * h.derivative[0] + grad_factor * s[0] * h.value;
-      out.derivative[1] = factor * h.derivative[1] + grad_factor * s[1] * h.value;
-      out.derivative[2] = factor * h.derivative[2] + grad_factor * s[2] * h.value;
-      phi[label.offset + m] = out;
+  // Traverse Layout's (degree, l, m) packing backwards to preserve the input harmonics.
+  // Degrees 0 and 1 are already in place.
+  int end = v.spin_components;
+  #pragma unroll
+  for (int d = max_degree; d >= 2; --d) {
+    if (d > v.order) continue;
+    #pragma unroll
+    for (int l = d; l >= 0; l -= 2) {
+      if (l > max_l) continue;
+      end -= 2 * l + 1;
+      const int exponent = (d - l) / 2;
+      const float factor = power(s2, exponent);
+      #pragma unroll
+      for (int m = 2 * l; m >= 0; --m) {
+        const T h = phi[l * l + m];
+        if constexpr (std::is_same_v<T, Value>) {
+          const float grad = exponent ? 2.0f * exponent * power(s2, exponent - 1) : 0.0f;
+          Value out;
+          out.value = factor * h.value;
+          #pragma unroll
+          for (int k = 0; k < 3; ++k)
+            out.derivative[k] = factor * h.derivative[k] + grad * s[k] * h.value;
+          phi[end + m] = out;
+        } else {
+          phi[end + m] = factor * h;
+        }
+      }
     }
   }
 }
@@ -1242,7 +1239,8 @@ __device__ __forceinline__ void radial_fused_chunk(
 // transposed density[ck][a][g] with single-pass lane=g contraction & factored w/dw, zero stack spill.
 template<class Layout, bool CenterVirial = false, int MaxChunk = 1, int BlockSize = 128>
 static __global__ void forces_components(
-  Layout v, int atom_count, int n, int structural_dim, int types, int basis, Geometry box,
+  Layout v, int first_channel, int num_chunks, int atom_count, int n,
+  int structural_dim, int types, int basis, Geometry box,
   const int* __restrict__ type, const int* __restrict__ active,
   const double* __restrict__ positions, const double* __restrict__ spins,
   const int* __restrict__ nn, const int* __restrict__ nl, const double* edges, int plane,
@@ -1252,7 +1250,7 @@ static __global__ void forces_components(
   double* force, double* mforce, double* virial, int virial_mode,
   float* virial_float, float* transfer,
   const int* __restrict__ reverse_index,
-  const CompactTerm* __restrict__ rev_terms) {
+  const CompactTerm* __restrict__ rev_terms, bool soc) {
   constexpr int width = 32, groups = BlockSize / width;
   constexpr int harmonics = Layout::harmonic_capacity, spin_capacity = Layout::spin_capacity;
   constexpr int kMaxL = harmonics_to_max_l<harmonics>();
@@ -1289,12 +1287,10 @@ static __global__ void forces_components(
   __shared__ State states[groups];
   const int lane = threadIdx.x % width;
   const int work = (blockIdx.x * blockDim.x + threadIdx.x) / width;
-  const int num_chunks = (v.channels + MaxChunk - 1) / MaxChunk;
   const int i = work / num_chunks;
   const int chunk_id = work % num_chunks;
   if (i >= atom_count) return;
-  const int c_base = chunk_id * MaxChunk;
-  const int chunk_c = (v.channels - c_base) < MaxChunk ? (v.channels - c_base) : MaxChunk;
+  const int c_base = first_channel + chunk_id * MaxChunk;
   constexpr unsigned mask = 0xffffffff;
   State& state = states[threadIdx.x / width];
   const int geometry_count = (v.lmax + 1) * (v.lmax + 1);
@@ -1303,11 +1299,16 @@ static __global__ void forces_components(
   const int type_i = type[i];
   const int nn_i = nn[i];
 
+  const bool center_active = active[type_i] != 0;
   if (lane == 0) {
-    float si[3];
-    read_spin(n, i, type, active, spins, si);
-    spherical_with_deriv_fast<kMaxSpinL>(si, state.setup.center);
-    expand_primitives_deriv_inplace(v, si, state.setup.center);
+    if (center_active) {
+      float si[3];
+      read_spin(n, i, type, active, spins, si);
+      spherical_with_deriv_fast<kMaxSpinL>(si, state.setup.center);
+      expand_primitives_inplace(v, si, state.setup.center);
+    } else {
+      state.setup.center[0] = {1.0f, {0.0f, 0.0f, 0.0f}};
+    }
   }
   __syncwarp(mask);
 
@@ -1316,11 +1317,17 @@ static __global__ void forces_components(
   float geometry_sum[MaxChunk] = {};
   float center_pull[3] = {};
 
+  // The constant is first in each geometry group and is the only surviving term at an inactive site.
+  const int center_begin = lane < geometry_count ? reverse_index[lane] : 0;
+  const int center_end = center_active && lane < geometry_count ? reverse_index[lane + 1] : center_begin + 1;
   const int nb_start = reverse_index[geometry_count];
   const int nb_end = reverse_index[geometry_count + v.spin_components];
 
+  // NoSOC has one neighbor term per nonconstant (spin, geometry) entry.
+  // SOC couples multiple outputs to each entry and needs a cleared accumulator.
+  const int clear_count = soc ? v.spin_components * geometry_count : 0;
   if constexpr (kSharedPull) {
-    for (int ck = 0; ck < chunk_c; ++ck) {
+    for (int ck = 0; ck < MaxChunk; ++ck) {
       const int c = c_base + ck;
       for (int k = 0; k < v.sector_count; ++k) {
         const Sector sector = v.sector(k);
@@ -1330,13 +1337,13 @@ static __global__ void forces_components(
         if (lane == 0 && sector.scalar_column >= 0)
           state.setup.pull[ck][sector.offset] += fp[(structural_dim + sector.scalar_column + c) * n + i];
       }
-      for (int idx = lane; idx < v.spin_components * geometry_count; idx += width) {
+      for (int idx = lane; idx < clear_count; idx += width) {
         state.density[ck][idx / geometry_count][idx % geometry_count] = 0.0f;
       }
     }
     __syncwarp(mask);
     if (lane < geometry_count) {
-      for (int k = reverse_index[lane]; k < reverse_index[lane + 1]; ++k) {
+      for (int k = center_begin; k < center_end; ++k) {
         const CompactTerm ct = rev_terms[k];
         const int spin = static_cast<int>((ct.packed >> 5) & 0x3fu);
         const int out = static_cast<int>((ct.packed >> 12) & 0x3ffu);
@@ -1344,14 +1351,12 @@ static __global__ void forces_components(
         const Value cs = state.setup.center[spin];
         #pragma unroll
         for (int ck = 0; ck < MaxChunk; ++ck) {
-          if (ck < chunk_c) {
-            const float adjoint = state.setup.pull[ck][out] *
-                weights[path * v.channels + (c_base + ck)] * ct.coefficient;
-            center_value[ck] += adjoint * cs.value;
-            center_gradient[ck][0] += adjoint * cs.derivative[0];
-            center_gradient[ck][1] += adjoint * cs.derivative[1];
-            center_gradient[ck][2] += adjoint * cs.derivative[2];
-          }
+          const float adjoint = state.setup.pull[ck][out] *
+              weights[path * v.channels + (c_base + ck)] * ct.coefficient;
+          center_value[ck] += adjoint * cs.value;
+          center_gradient[ck][0] += adjoint * cs.derivative[0];
+          center_gradient[ck][1] += adjoint * cs.derivative[1];
+          center_gradient[ck][2] += adjoint * cs.derivative[2];
         }
       }
     }
@@ -1363,15 +1368,14 @@ static __global__ void forces_components(
       const int path = static_cast<int>((ct.packed >> 22) & 0x3ffu);
       #pragma unroll
       for (int ck = 0; ck < MaxChunk; ++ck) {
-        if (ck < chunk_c) {
-          const float adjoint = state.setup.pull[ck][out] *
-              weights[path * v.channels + (c_base + ck)] * ct.coefficient;
-          atomicAdd(&state.density[ck][spin][geom], adjoint);
-        }
+        const float adjoint = state.setup.pull[ck][out] *
+            weights[path * v.channels + (c_base + ck)] * ct.coefficient;
+        if (soc) atomicAdd(&state.density[ck][spin][geom], adjoint);
+        else state.density[ck][spin][geom] = adjoint;
       }
     }
-    if (lane == 0) {
-      for (int ck = 0; ck < chunk_c; ++ck) {
+    if (lane == 0 && center_active) {
+      for (int ck = 0; ck < MaxChunk; ++ck) {
         const int c = c_base + ck;
         for (int k = 0; k < v.center_count; ++k) {
           const Center term = v.center(k);
@@ -1398,7 +1402,6 @@ static __global__ void forces_components(
   } else {
     #pragma unroll
     for (int ck = 0; ck < MaxChunk; ++ck) {
-      if (ck >= chunk_c) break;
       const int c = c_base + ck;
       for (int k = 0; k < v.sector_count; ++k) {
         const Sector sector = v.sector(k);
@@ -1408,13 +1411,13 @@ static __global__ void forces_components(
         if (lane == 0 && sector.scalar_column >= 0)
           state.setup.pull[0][sector.offset] += fp[(structural_dim + sector.scalar_column + c) * n + i];
       }
-      for (int idx = lane; idx < v.spin_components * geometry_count; idx += width) {
+      for (int idx = lane; idx < clear_count; idx += width) {
         state.density[ck][idx / geometry_count][idx % geometry_count] = 0.0f;
       }
       __syncwarp(mask);
       if (lane < geometry_count) {
         float cv = 0.0f, cg0 = 0.0f, cg1 = 0.0f, cg2 = 0.0f;
-        for (int k = reverse_index[lane]; k < reverse_index[lane + 1]; ++k) {
+        for (int k = center_begin; k < center_end; ++k) {
           const CompactTerm ct = rev_terms[k];
           const int spin = static_cast<int>((ct.packed >> 5) & 0x3fu);
           const int out = static_cast<int>((ct.packed >> 12) & 0x3ffu);
@@ -1440,9 +1443,10 @@ static __global__ void forces_components(
         const int path = static_cast<int>((ct.packed >> 22) & 0x3ffu);
         const float adjoint = state.setup.pull[0][out] *
             weights[path * v.channels + c] * ct.coefficient;
-        atomicAdd(&state.density[ck][spin][geom], adjoint);
+        if (soc) atomicAdd(&state.density[ck][spin][geom], adjoint);
+        else state.density[ck][spin][geom] = adjoint;
       }
-      if (lane == 0) {
+      if (lane == 0 && center_active) {
         for (int k = 0; k < v.center_count; ++k) {
           const Center term = v.center(k);
           const float wt = state.setup.pull[0][term.output] * center[term.weight * v.channels + c];
@@ -1491,7 +1495,7 @@ static __global__ void forces_components(
         u_e[1] = r_e[1] * rinv_e;
         u_e[2] = r_e[2] * rinv_e;
         radial_fused_chunk<true, MaxChunk>(
-            basis, pair, v.channels, c_base, chunk_c, cutoff, distance, angular, w_e, dw_e);
+            basis, pair, v.channels, c_base, MaxChunk, cutoff, distance, angular, w_e, dw_e);
         j_act = active[type_j] != 0 ? 1 : 0;
         if (j_act) {
           sj_e[0] = static_cast<float>(spins[j_edge]);
@@ -1544,7 +1548,7 @@ static __global__ void forces_components(
       }
       if (do_phi) {
         const int id = lane - E;
-        expand_primitives_deriv_inplace(v, state.run.sj[e0 + id], state.run.phi[id]);
+        expand_primitives_inplace(v, state.run.sj[e0 + id], state.run.phi[id]);
       }
       __syncwarp(mask);
 
@@ -1565,11 +1569,9 @@ static __global__ void forces_components(
           float w_cv = 0.0f, dw_cv = 0.0f;
           #pragma unroll
           for (int ck = 0; ck < MaxChunk; ++ck) {
-            if (ck < chunk_c) {
-              geometry_sum[ck] += w[ck] * y.value;
-              w_cv += w[ck] * center_value[ck];
-              dw_cv += dw[ck] * center_value[ck];
-            }
+            geometry_sum[ck] += w[ck] * y.value;
+            w_cv += w[ck] * center_value[ck];
+            dw_cv += dw[ck] * center_value[ck];
           }
           if (j_active) {
             if constexpr (MaxChunk == 1) {
@@ -1593,7 +1595,7 @@ static __global__ void forces_components(
               float w_y[MaxChunk];
               #pragma unroll
               for (int ck = 0; ck < MaxChunk; ++ck) {
-                w_y[ck] = (ck < chunk_c) ? (w[ck] * y.value) : 0.0f;
+                w_y[ck] = w[ck] * y.value;
               }
               float np0 = 0.0f, np1 = 0.0f, np2 = 0.0f;
               for (int a = 1; a < v.spin_components; ++a) {
@@ -1601,11 +1603,9 @@ static __global__ void forces_components(
                 float wy = 0.0f;
                 #pragma unroll
                 for (int ck = 0; ck < MaxChunk; ++ck) {
-                  if (ck < chunk_c) {
-                    const float dck = state.density[ck][a][lane];
-                    dot[ck] += dck * phi.value;
-                    wy += w_y[ck] * dck;
-                  }
+                  const float dck = state.density[ck][a][lane];
+                  dot[ck] += dck * phi.value;
+                  wy += w_y[ck] * dck;
                 }
                 np0 += wy * phi.derivative[0];
                 np1 += wy * phi.derivative[1];
@@ -1613,10 +1613,8 @@ static __global__ void forces_components(
               }
               #pragma unroll
               for (int ck = 0; ck < MaxChunk; ++ck) {
-                if (ck < chunk_c) {
-                  w_cv += w[ck] * dot[ck];
-                  dw_cv += dw[ck] * dot[ck];
-                }
+                w_cv += w[ck] * dot[ck];
+                dw_cv += dw[ck] * dot[ck];
               }
               neighbor_pull[0] = np0;
               neighbor_pull[1] = np1;
@@ -1676,11 +1674,9 @@ static __global__ void forces_components(
   float geometry_pull[3] = {};
   #pragma unroll
   for (int ck = 0; ck < MaxChunk; ++ck) {
-    if (ck < chunk_c) {
-      geometry_pull[0] += geometry_sum[ck] * center_gradient[ck][0];
-      geometry_pull[1] += geometry_sum[ck] * center_gradient[ck][1];
-      geometry_pull[2] += geometry_sum[ck] * center_gradient[ck][2];
-    }
+    geometry_pull[0] += geometry_sum[ck] * center_gradient[ck][0];
+    geometry_pull[1] += geometry_sum[ck] * center_gradient[ck][1];
+    geometry_pull[2] += geometry_sum[ck] * center_gradient[ck][2];
   }
   #pragma unroll
   for (int offset = width / 2; offset > 0; offset /= 2)
@@ -3313,7 +3309,7 @@ static __global__ void descriptors_components_fast(
     }
     if (do_phi) {
       const int id = lane - B;
-      expand_primitives_values_inplace(v, state.batch.sj[id], state.batch.phi[id]);
+      expand_primitives_inplace(v, state.batch.sj[id], state.batch.phi[id]);
     }
     __syncwarp(mask);
 
@@ -3345,7 +3341,7 @@ static __global__ void descriptors_components_fast(
     float si[3];
     read_spin(n, i, type, active, spins, si);
     spherical_values_fast<kMaxSpinL>(si, state.out.phi_i);
-    expand_primitives_values_inplace(v, si, state.out.phi_i);
+    expand_primitives_inplace(v, si, state.out.phi_i);
     if (c_base == 0) {
       int column = structural_dim;
       for (int p = 1; p < v.primitive_count; ++p)

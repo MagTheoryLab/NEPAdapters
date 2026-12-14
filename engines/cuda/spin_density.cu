@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace nep_adapters::spin_density::md {
 bool prefer_ghost_coordinates(const View& layout) {
@@ -256,33 +257,36 @@ void launch(Layout layout, const ModelProtocol& p, int count, const SimulationBo
             m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.descriptors,
             m.spin_coop_index, m.spin_fwd_terms);
       }
-    } else if (layout.channels == 1) {
-      constexpr int kMaxChunk = 1;
-      constexpr int kBlock = 128;
-      const int warp_blocks = grid_blocks(count, 32, kBlock);
-      spin_density::forces_components<Layout, CenterVirial, kMaxChunk, kBlock><<<warp_blocks, kBlock, 0, stream>>>(
-          layout, count, stride, p.struct_descriptor_dim,
-          p.num_types, p.spin_basis_size, geometry,
-          w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
-          w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
-          m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.fp,
-          w.force_soa3, w.mforce_soa3, w.virial_soa9, mode, w.per_atom_virial_float_soa9,
-          transfer ? w.spin_transfer_soa9 : nullptr, m.spin_coop_index, m.spin_rev_terms);
+      check_launch();
     } else {
-      constexpr int kMaxChunk = 2;
-      constexpr int kBlock = 64;
-      const int num_chunks = (layout.channels + kMaxChunk - 1) / kMaxChunk;
-      const int warp_blocks = grid_blocks(count, num_chunks * 32, kBlock);
-      spin_density::forces_components<Layout, CenterVirial, kMaxChunk, kBlock><<<warp_blocks, kBlock, 0, stream>>>(
-          layout, count, stride, p.struct_descriptor_dim,
-          p.num_types, p.spin_basis_size, geometry,
-          w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
-          w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
-          m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.fp,
-          w.force_soa3, w.mforce_soa3, w.virial_soa9, mode, w.per_atom_virial_float_soa9,
-          transfer ? w.spin_transfer_soa9 : nullptr, m.spin_coop_index, m.spin_rev_terms);
+      const auto launch_chunk = [&](auto width, int first, int chunks) {
+        constexpr int kMaxChunk = decltype(width)::value;
+        constexpr int kBlock = kMaxChunk == 1 ? 128 : 64;
+        const int warp_blocks = grid_blocks(count, chunks * 32, kBlock);
+        spin_density::forces_components<Layout, CenterVirial, kMaxChunk, kBlock><<<warp_blocks, kBlock, 0, stream>>>(
+            layout, first, chunks, count, stride, p.struct_descriptor_dim,
+            p.num_types, p.spin_basis_size, geometry,
+            w.types, m.spin_dof_type_active, w.positions_soa3, w.spins_soa3,
+            w.nn_radial, w.nl_radial_slot_major, nullptr, plane, m.spin_cutoff_pair,
+            m.spin_radial_coefficients, m.spin_parameters, w.spin_moments, w.fp,
+            w.force_soa3, w.mforce_soa3, w.virial_soa9, mode, w.per_atom_virial_float_soa9,
+            transfer ? w.spin_transfer_soa9 : nullptr, m.spin_coop_index, m.spin_rev_terms, p.spin_soc != 0);
+        check_launch();
+      };
+      // Prefer a single launch of full channel groups. Mix widths only to avoid a partial group.
+      const int channels = layout.channels;
+      if (channels == 1) {
+        launch_chunk(std::integral_constant<int, 1>{}, 0, 1);
+      } else if (channels % 3 == 0) {
+        launch_chunk(std::integral_constant<int, 3>{}, 0, channels / 3);
+      } else if (channels % 2 == 0) {
+        launch_chunk(std::integral_constant<int, 2>{}, 0, channels / 2);
+      } else {
+        const int pairs = 3 - channels % 3;
+        launch_chunk(std::integral_constant<int, 2>{}, 0, pairs);
+        launch_chunk(std::integral_constant<int, 3>{}, 2 * pairs, (channels - 2 * pairs) / 3);
+      }
     }
-    check_launch();
     return;
   }
 

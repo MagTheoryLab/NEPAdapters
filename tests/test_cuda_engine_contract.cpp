@@ -14,6 +14,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #ifndef NEP_ADAPTERS_CUDA_TEST_MODEL_PATH
 #  error "NEP_ADAPTERS_CUDA_TEST_MODEL_PATH must be defined"
@@ -228,6 +229,23 @@ int main() {
     return EXIT_FAILURE;
   const auto density_workspace = nep_adapters::cuda_backend::make_internal_neighbor_workspace_plan(density, 4, 1);
   if (!density_workspace.find_array("spin_moments")) return EXIT_FAILURE;
+  // Inactive centers use only the first term of each geometry group in forces_components.
+  for (int l = 2; l <= 4; ++l) {
+    for (int order = 1; order <= 4; ++order) {
+      for (int soc : {0, 1}) {
+        const nep_adapters::spin_density::Layout layout(3, l, order, soc);
+        std::vector<bool> seen((l + 1) * (l + 1));
+        for (const auto& term : layout.terms) {
+          if (term.neighbor) continue;
+          const bool first = !seen[term.geometry];
+          if (first != (term.spin == 0)) return EXIT_FAILURE;
+          seen[term.geometry] = true;
+        }
+        for (bool present : seen)
+          if (!present) return EXIT_FAILURE;
+      }
+    }
+  }
   density.spin_basis_size = (density.basis_size_angular == 6) ? 10 : 6;
   if (!nep_adapters::cuda_backend::supports_cuda_spin_shape(density)) return EXIT_FAILURE;
   density.spin_basis_size = 13;
