@@ -500,6 +500,25 @@ std::vector<Case> make_cases() {
             8.0e-3,
         });
   }
+  // Isolate the last radial channel of L=8 across all three subwarp widths.
+  for (int n_count : {2, 5, 9}) {
+    const int dim = 1 + 8 * n_count;
+    std::vector<double> values(dim + 3, 0.0);
+    values[dim - 1] = 1.0;
+    values[dim + 1] = 1.0;
+    values.insert(values.end(), 1 + n_count, 0.0);
+    values.back() = 0.5;
+    values.insert(values.end(), dim, 1.0);
+    cases.push_back({
+        "angular_l8_n" + std::to_string(n_count),
+        "nep4 1 C\n"
+        "cutoff 4 4 8 8\n"
+        "n_max 0 " + std::to_string(n_count - 1) +
+            "\nbasis_size 0 0\nl_max 8 0 0\nANN 1 0\n" + values_text(values),
+        {0.20, 0.20, 0.20, 11.40, 1.90, 1.00, 2.40, 0.50, 0.30},
+        2.0e-5,
+    });
+  }
   return cases;
 }
 
@@ -526,7 +545,7 @@ int main() {
     if (!compare_prediction(test_case, cpu, cuda)) {
       return EXIT_FAILURE;
     }
-    if (test_case.name == "angular_l8" &&
+    if (test_case.name.find("angular_l8") == 0 &&
         !check_cuda_finite_difference(test_case, model_path, cuda)) {
       return EXIT_FAILURE;
     }

@@ -13,6 +13,8 @@ namespace {
 
 constexpr float kPi = 3.1415927f;
 constexpr int kAngularForceThreads = 32;
+// Only L <= 4 has cross-component derivatives that require shared staging.
+constexpr int kCoupledComponents = 24;
 
 void check_cuda(cudaError_t status, const char* message) {
   if (status != cudaSuccess) {
@@ -549,9 +551,6 @@ __device__ __forceinline__ float regular_weight(int alpha) {
 }
 
 __device__ __forceinline__ int regular_channel_extended(int alpha) {
-  if (alpha < 24) {
-    return regular_channel(alpha);
-  }
   if (alpha < 35) {
     return 4;
   }
@@ -592,7 +591,6 @@ __device__ __forceinline__ void add_pull_scales(
   }
 }
 
-template <int AngularComponents>
 __device__ __noinline__ void build_angular_pull(
     int l_max_3body,
     int has_q_222,
@@ -605,19 +603,12 @@ __device__ __noinline__ void build_angular_pull(
     const float* fp_channels,
     float* pull) {
   const int abc_count = (l_max_3body + 1) * (l_max_3body + 1) - 1;
-  if constexpr (AngularComponents == 24) {
 #pragma unroll
-    for (int alpha = 0; alpha < AngularComponents; ++alpha) {
-      pull[alpha] = alpha < abc_count
-          ? regular_weight(alpha) * sum[alpha] *
-                fp_channels[regular_channel(alpha)]
-          : 0.0f;
-    }
-  } else {
-    for (int alpha = 0; alpha < abc_count; ++alpha) {
-      pull[alpha] = regular_weight_extended(alpha) * sum[alpha] *
-          fp_channels[regular_channel_extended(alpha)];
-    }
+  for (int alpha = 0; alpha < kCoupledComponents; ++alpha) {
+    pull[alpha] = alpha < abc_count
+        ? regular_weight(alpha) * sum[alpha] *
+              fp_channels[regular_channel(alpha)]
+        : 0.0f;
   }
 
   int channel = l_max_3body;
@@ -943,43 +934,19 @@ __device__ __forceinline__ void contract_angular_pull_n(
   }
 }
 
-__device__ __forceinline__ void contract_extended_pull(
-    const float* owned_pull,
-    int owned_n_stride,
-    int active_n_count,
-    int warp_width,
-    int alpha,
-    const float* gn,
-    const float* gnp,
-    float& gn_scale,
-    float& gnp_scale) {
-  constexpr unsigned kFullWarpMask = 0xffffffffu;
-  const int round = alpha / warp_width;
-  const int source_lane = alpha - round * warp_width;
-  gn_scale = 0.0f;
-  gnp_scale = 0.0f;
-  for (int n = 0; n < active_n_count; ++n) {
-    const float pull = __shfl_sync(
-        kFullWarpMask,
-        owned_pull[round * owned_n_stride + n],
-        source_lane,
-        warp_width);
-    gn_scale += pull * gn[n];
-    gnp_scale += pull * gnp[n];
-  }
-}
-
-template <int L>
-__device__ __noinline__ void accumulate_extended_order(
-    const float* owned_pull,
-    int owned_n_stride,
-    int active_n_count,
-    int warp_width,
-    const float* gn,
-    const float* gnp,
+template <int L, int WarpWidth, int NCount>
+__device__ __forceinline__ void accumulate_extended_order(
+    const float owned_pull[][NCount],
+    const float (&gn)[NCount],
+    const float (&gnp)[NCount],
     const float* unit,
     float& radial_sum,
     float* grad_sum) {
+  // Keep both indices static so the edge loop can read the pull from registers.
+  const auto contract = [&](int alpha, float& scale, float& derivative) {
+    contract_angular_pull_n<NCount, WarpWidth>(
+        owned_pull[alpha / WarpWidth], alpha % WarpWidth, gn, gnp, scale, derivative);
+  };
   constexpr int kStart = L * L - 1;
   const float x = unit[0];
   const float y = unit[1];
@@ -992,6 +959,7 @@ __device__ __noinline__ void accumulate_extended_order(
 
   float real_part = 1.0f;
   float imag_part = 0.0f;
+#pragma unroll
   for (int n1 = 0; n1 <= L; ++n1) {
     const int n2_start = (L + n1) % 2 == 0 ? 0 : 1;
     float z_factor = 0.0f;
@@ -1010,16 +978,7 @@ __device__ __noinline__ void accumulate_extended_order(
     if (n1 == 0) {
       float gn_scale = 0.0f;
       float gnp_scale = 0.0f;
-      contract_extended_pull(
-          owned_pull,
-          owned_n_stride,
-          active_n_count,
-          warp_width,
-          kStart,
-          gn,
-          gnp,
-          gn_scale,
-          gnp_scale);
+      contract(kStart, gn_scale, gnp_scale);
       add_unit_spherical_derivative_accumulated(
           gn_scale,
           gnp_scale,
@@ -1040,16 +999,7 @@ __device__ __noinline__ void accumulate_extended_order(
 
     float real_gn_scale = 0.0f;
     float real_gnp_scale = 0.0f;
-    contract_extended_pull(
-        owned_pull,
-        owned_n_stride,
-        active_n_count,
-        warp_width,
-        kStart + 2 * n1 - 1,
-        gn,
-        gnp,
-        real_gn_scale,
-        real_gnp_scale);
+    contract(kStart + 2 * n1 - 1, real_gn_scale, real_gnp_scale);
     add_unit_spherical_derivative_accumulated(
         real_gn_scale,
         real_gnp_scale,
@@ -1062,16 +1012,7 @@ __device__ __noinline__ void accumulate_extended_order(
 
     float imag_gn_scale = 0.0f;
     float imag_gnp_scale = 0.0f;
-    contract_extended_pull(
-        owned_pull,
-        owned_n_stride,
-        active_n_count,
-        warp_width,
-        kStart + 2 * n1,
-        gn,
-        gnp,
-        imag_gn_scale,
-        imag_gnp_scale);
+    contract(kStart + 2 * n1, imag_gn_scale, imag_gnp_scale);
     add_unit_spherical_derivative_accumulated(
         imag_gn_scale,
         imag_gnp_scale,
@@ -1259,11 +1200,11 @@ __global__ void accumulate_angular_forces_pull_tile(
     double* __restrict__ virial_soa9,
     int virial_to_neighbor) {
   constexpr int kAngularComponents =
-      ExtendedAngular ? angular_harmonics::kMaxAngularComponents : 24;
+      ExtendedAngular ? angular_harmonics::kMaxAngularComponents : kCoupledComponents;
   constexpr int kMaxFpChannels = ExtendedAngular ? 14 : 10;
   constexpr int kAlphaRounds =
       (kAngularComponents + EdgesPerAtomBatch - 1) / EdgesPerAtomBatch;
-  constexpr int kSumPerAtom = NCount * kAngularComponents;
+  constexpr int kSumPerAtom = NCount * kCoupledComponents;
   constexpr int kFpPerAtom = NCount * kMaxFpChannels;
   constexpr unsigned kFullWarpMask = 0xffffffffu;
   static_assert(NCount > 0);
@@ -1311,17 +1252,11 @@ __global__ void accumulate_angular_forces_pull_tile(
   __shared__ float tile_fp[AtomsPerWarp * kFpPerAtom];
   __shared__ float tile_pull[AtomsPerWarp * kSumPerAtom];
 
-  const int active_sum_per_atom =
-      NCount * (ExtendedAngular ? abc_count : kAngularComponents);
-  for (int flat = lane; flat < AtomsPerWarp * active_sum_per_atom;
-       flat += blockDim.x) {
+  for (int flat = lane; flat < AtomsPerWarp * kSumPerAtom; flat += blockDim.x) {
     const int local_atom = flat % AtomsPerWarp;
-    const int active_component = flat / AtomsPerWarp;
-    const int active_abc_count =
-        ExtendedAngular ? abc_count : kAngularComponents;
-    const int n = active_component / active_abc_count;
-    const int alpha = active_component - n * active_abc_count;
-    const int component = n * kAngularComponents + alpha;
+    const int component = flat / AtomsPerWarp;
+    const int n = component / kCoupledComponents;
+    const int alpha = component % kCoupledComponents;
     const int candidate_atom = atom_base + local_atom;
     const int source_atom = use_center_grouping
         ? tile_atoms[local_atom]
@@ -1358,7 +1293,7 @@ __global__ void accumulate_angular_forces_pull_tile(
   __syncthreads();
 
   for (int n = edge_lane; n < NCount; n += EdgesPerAtomBatch) {
-    build_angular_pull<kAngularComponents>(
+    build_angular_pull(
         l_max_3body,
         has_q_222,
         has_q_1111,
@@ -1366,25 +1301,28 @@ __global__ void accumulate_angular_forces_pull_tile(
         has_q_123,
         has_q_233,
         has_q_134,
-        tile_sum + atom_in_tile * kSumPerAtom + n * kAngularComponents,
+        tile_sum + (atom_in_tile * NCount + n) * kCoupledComponents,
         tile_fp + atom_in_tile * kFpPerAtom + n * kMaxFpChannels,
-        tile_pull + atom_in_tile * kSumPerAtom + n * kAngularComponents);
+        tile_pull + (atom_in_tile * NCount + n) * kCoupledComponents);
   }
   __syncthreads();
 
-  const int active_alpha_rounds = ExtendedAngular
-      ? (abc_count + EdgesPerAtomBatch - 1) / EdgesPerAtomBatch
-      : kAlphaRounds;
   float owned_pull[kAlphaRounds][NCount];
 #pragma unroll
-  for (int round = 0; round < active_alpha_rounds; ++round) {
+  for (int round = 0; round < kAlphaRounds; ++round) {
     const int alpha = round * EdgesPerAtomBatch + edge_lane;
 #pragma unroll
     for (int n = 0; n < NCount; ++n) {
-      owned_pull[round][n] = alpha < abc_count
-          ? tile_pull[
-                atom_in_tile * kSumPerAtom + n * kAngularComponents + alpha]
-          : 0.0f;
+      const int index = atom_in_tile * NCount + n;
+      if (alpha >= abc_count) {
+        owned_pull[round][n] = 0.0f;
+      } else if (alpha < kCoupledComponents) {
+        owned_pull[round][n] = tile_pull[index * kCoupledComponents + alpha];
+      } else {
+        owned_pull[round][n] = regular_weight_extended(alpha) *
+            sum_fxyz[atom + atom_stride * (n * abc_count + alpha)] *
+            tile_fp[index * kMaxFpChannels + regular_channel_extended(alpha)];
+      }
     }
   }
 
@@ -1479,7 +1417,7 @@ __global__ void accumulate_angular_forces_pull_tile(
     float grad_sum[3] = {0.0f, 0.0f, 0.0f};
     if constexpr (!ExtendedAngular) {
 #pragma unroll
-      for (int round = 0; round < active_alpha_rounds; ++round) {
+      for (int round = 0; round < kAlphaRounds; ++round) {
 #pragma unroll
         for (int source = 0; source < EdgesPerAtomBatch; ++source) {
           const int alpha = round * EdgesPerAtomBatch + source;
@@ -1505,13 +1443,13 @@ __global__ void accumulate_angular_forces_pull_tile(
       }
     } else {
       constexpr int kLowAlphaRounds =
-          (24 + EdgesPerAtomBatch - 1) / EdgesPerAtomBatch;
+          (kCoupledComponents + EdgesPerAtomBatch - 1) / EdgesPerAtomBatch;
 #pragma unroll
       for (int round = 0; round < kLowAlphaRounds; ++round) {
 #pragma unroll
         for (int source = 0; source < EdgesPerAtomBatch; ++source) {
           const int alpha = round * EdgesPerAtomBatch + source;
-          if (alpha < 24) {
+          if (alpha < kCoupledComponents) {
             float gn_scale = 0.0f;
             float gnp_scale = 0.0f;
             contract_angular_pull_n<NCount, EdgesPerAtomBatch>(
@@ -1531,54 +1469,21 @@ __global__ void accumulate_angular_forces_pull_tile(
           }
         }
       }
-      const float* owned_pull_flat = &owned_pull[0][0];
       if (l_max_3body >= 5) {
-        accumulate_extended_order<5>(
-            owned_pull_flat,
-            NCount,
-            NCount,
-            EdgesPerAtomBatch,
-            gn,
-            gnp,
-            unit,
-            radial_sum,
-            grad_sum);
+        accumulate_extended_order<5, EdgesPerAtomBatch>(
+            owned_pull, gn, gnp, unit, radial_sum, grad_sum);
       }
       if (l_max_3body >= 6) {
-        accumulate_extended_order<6>(
-            owned_pull_flat,
-            NCount,
-            NCount,
-            EdgesPerAtomBatch,
-            gn,
-            gnp,
-            unit,
-            radial_sum,
-            grad_sum);
+        accumulate_extended_order<6, EdgesPerAtomBatch>(
+            owned_pull, gn, gnp, unit, radial_sum, grad_sum);
       }
       if (l_max_3body >= 7) {
-        accumulate_extended_order<7>(
-            owned_pull_flat,
-            NCount,
-            NCount,
-            EdgesPerAtomBatch,
-            gn,
-            gnp,
-            unit,
-            radial_sum,
-            grad_sum);
+        accumulate_extended_order<7, EdgesPerAtomBatch>(
+            owned_pull, gn, gnp, unit, radial_sum, grad_sum);
       }
       if (l_max_3body >= 8) {
-        accumulate_extended_order<8>(
-            owned_pull_flat,
-            NCount,
-            NCount,
-            EdgesPerAtomBatch,
-            gn,
-            gnp,
-            unit,
-            radial_sum,
-            grad_sum);
+        accumulate_extended_order<8, EdgesPerAtomBatch>(
+            owned_pull, gn, gnp, unit, radial_sum, grad_sum);
       }
     }
 

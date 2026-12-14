@@ -225,5 +225,33 @@ int main(int argc, char** argv) {
           {0.0, 0.0, 0.0, 1.5, 0.0, 0.0})) {
     return EXIT_FAILURE;
   }
+
+  // Exercise the last radial basis term and an unpaired L=8 angular channel.
+  std::vector<std::string> wide = {
+      "nep4 1 C", "cutoff 4 4 8 8", "n_max 0 2", "basis_size 16 1",
+      "l_max 8 0 0", "ANN 1 0"};
+  constexpr int dim = 1 + 3 * 8;
+  wide.insert(wide.end(), dim + 3, "0.1");
+  wide.insert(wide.end(), 16, "0");
+  wide.insert(wide.end(), {"0.5", "0.2", "-0.1", "0.3", "0.1", "-0.4", "0.2"});
+  wide.insert(wide.end(), dim, "1");
+  const auto wide_path = write_model("cuda_wide_basis_protocol.nep", wide);
+  // The last two centers have one and zero neighbors, respectively.
+  if (!check_cpu_cuda_parity(
+          wide_path,
+          {0, 0, 0, 0, 0},
+          {0.0, 0.0, 0.0, 1.5, 0.2, 0.3, 0.4, 1.7, 0.1,
+           4.8, 0.2, 0.3, 5.0, 5.0, 5.0})) {
+    return EXIT_FAILURE;
+  }
+  // Seven neighbors exercise all four lanes and a partial second round.
+  if (!check_cpu_cuda_parity(
+          wide_path,
+          {0, 0, 0, 0, 0, 0, 0, 0, 0},
+          {0.0, 0.0, 0.0, 2.6, 0.1, 0.2, 0.2, 2.7, 0.3,
+           0.1, 0.3, 2.8, 7.1, 0.2, 0.1, 0.2, 7.0, 0.4,
+           0.3, 0.4, 6.9, 1.8, 1.7, 1.9, 5.0, 5.0, 5.0})) {
+    return EXIT_FAILURE;
+  }
   return EXIT_SUCCESS;
 }

@@ -1,6 +1,7 @@
 /* Adapted from GPUMD 73f6b09. SPDX-License-Identifier: LGPL-3.0-or-later */
 #pragma once
 #include "model_protocol.hpp"
+#include <stdexcept>
 
 namespace nep_adapters::spin_density {
 struct PrimitiveBasis {
@@ -82,9 +83,13 @@ struct SpinProjection {
           if (!layout.terms[t].neighbor)
             continue;
           auto match = std::find_if(centers.begin(), centers.end(), [&](int local) {
-            return partner[local] < 0 && layout.terms[local].output == layout.terms[t].output;
+            const Term& center = layout.terms[local];
+            const Term& neighbor = layout.terms[t];
+            return partner[local] < 0 && center.output == neighbor.output &&
+                   center.geometry == neighbor.geometry && center.spin == neighbor.spin;
           });
           if (match == centers.end()) {
+            if (!transpose) throw std::runtime_error("unpaired forward spin projection");
             centers.push_back(t);
             partner[t] = t;
           } else {
@@ -111,7 +116,7 @@ struct SpinProjection {
         for (int k = 0; k < row.count; ++k) {
           const int t = by_output[row.output][k];
           const Term& term = layout.terms[t];
-          const int input = transpose ? term.output : density_index(term);
+          const int input = transpose ? term.output : (paired ? term.geometry : density_index(term));
           for (int c = 0; c < layout.channels; ++c) {
             const int offset = row.begin + (k * layout.channels + c) * width;
             packed[offset] = {
