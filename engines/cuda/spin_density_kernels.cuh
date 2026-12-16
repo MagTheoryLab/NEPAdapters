@@ -2,83 +2,37 @@
 #pragma once
 #include <type_traits>
 #include "../common/spin_density_layout.hpp"
+#include "radial_basis_device.cuh"
 #include "simulation_box_device.cuh"
 #include "spin_density_harmonics.cuh"
 #include "spin_md_projection.hpp"
 
 namespace nep_adapters::spin_density {
-__device__ __forceinline__ void find_fc_and_fcp(
+__device__ __forceinline__ void find_fc_and_scaled_fcp(
     float rc,
-    float rcinv,
     float r,
+    float& r_scaled,
     float& fc,
-    float& fcp) {
-  if (r < rc) {
-    const float arg = 3.14159265358979323846f * (r * rcinv);
-    float s, c;
-    sincosf(arg, &s, &c);
-    fc = 0.5f * c + 0.5f;
-    fcp = -1.5707963f * s * rcinv;
-  } else {
-    fc = 0.0f;
-    fcp = 0.0f;
-  }
+    float& dfc_dx) {
+  cuda_backend::radial_basis::cutoff_value_and_scaled_derivative(
+      rc, r, r_scaled, fc, dfc_dx);
 }
 
-__device__ __forceinline__ float find_fc_only(
-    float rc,
-    float rcinv,
-    float r) {
-  if (r < rc) {
-    return 0.5f * cosf(3.14159265358979323846f * (r * rcinv)) + 0.5f;
-  }
-  return 0.0f;
+__device__ __forceinline__ float find_fc_only_scaled(float r_scaled) {
+  return cuda_backend::radial_basis::cutoff_value_from_scaled(r_scaled);
 }
 
-__device__ __forceinline__ void find_fn_and_fnp(
-    int n,
-    float rcinv,
-    float r,
+__device__ inline void radial_basis_scaled(
+    int basis,
+    float r_scaled,
     float fc,
-    float fcp,
-    float& fn,
-    float& fnp) {
-  if (n == 0) {
-    fn = fc;
-    fnp = fcp;
-    return;
+    float dfc_dx,
+    float* fn,
+    float* dfn_dx) {
+  for (int k = 0; k <= basis; ++k) {
+    cuda_backend::radial_basis::chebyshev_basis_scaled(
+        k, r_scaled, fc, dfc_dx, fn[k], dfn_dx[k]);
   }
-
-  const float r_scaled = r * rcinv;
-  const float x = 2.0f * (r_scaled - 1.0f) * (r_scaled - 1.0f) - 1.0f;
-  if (n == 1) {
-    fn = (x + 1.0f) * 0.5f;
-    fnp = 2.0f * (r_scaled - 1.0f) * rcinv * fc + fn * fcp;
-    fn *= fc;
-    return;
-  }
-
-  float t0 = 1.0f;
-  float t1 = x;
-  float t2 = x;
-  float u0 = 1.0f;
-  float u1 = 2.0f * x;
-  for (int m = 2; m <= n; ++m) {
-    t2 = 2.0f * x * t1 - t0;
-    t0 = t1;
-    t1 = t2;
-    const float u2 = 2.0f * x * u1 - u0;
-    u0 = u1;
-    u1 = u2;
-  }
-  fn = (t2 + 1.0f) * 0.5f;
-  fnp = n * u0 * 2.0f * (r_scaled - 1.0f) * rcinv;
-  fnp = fnp * fc + fn * fcp;
-  fn *= fc;
-}
-
-__device__ inline void radial_basis(int basis, float inverse, float distance, float fc, float fcp, float* fn, float* fnp) {
-  for (int k = 0; k <= basis; ++k) find_fn_and_fnp(k, inverse, distance, fc, fcp, fn[k], fnp[k]);
 }
 
 // The generic and compiled layouts use the same arithmetic and output ordering.
@@ -193,59 +147,64 @@ __device__ inline void radial(Layout v, int slot, int plane, int c, int channels
     }
     return;
   }
-  const float inverse = 1/cutoff;
-  float fc = 0.0f, fcp = 0.0f;
-  if constexpr (NeedDeriv) {
-    find_fc_and_fcp(cutoff, inverse, distance, fc, fcp);
-  } else {
-    fc = find_fc_only(cutoff, inverse, distance);
-  }
   weight = derivative = 0;
+  if (distance >= cutoff) return;
+  float r_scaled = 0.0f, fc = 0.0f, dfc_dx = 0.0f;
+  if constexpr (NeedDeriv) {
+    find_fc_and_scaled_fcp(cutoff, distance, r_scaled, fc, dfc_dx);
+  } else {
+    r_scaled = distance / cutoff;
+    fc = find_fc_only_scaled(r_scaled);
+  }
   if constexpr (Layout::contracted) {
     // Consume the basis immediately. Restarting T/U for each order performs
     // quadratic work and forces the dynamically indexed basis arrays to spill.
     const float* coefficients = angular + (pair*channels+c)*(basis+1);
     weight += fc * coefficients[0];
     if constexpr (NeedDeriv) {
-      derivative += fcp * coefficients[0];
+      derivative += dfc_dx * coefficients[0];
     }
-    if (basis == 0) return;
-    const float offset = distance * inverse - 1.0f;
-    const float x = 2.0f * offset * offset - 1.0f;
-    const float half_fc = 0.5f * fc;
-    float fn = (x + 1.0f) * half_fc;
-    weight += fn * coefficients[1];
-    if constexpr (NeedDeriv) {
-      const float fn0 = (x + 1.0f) * 0.5f;
-      const float fnp = 2.0f * offset * inverse * fc + fn0 * fcp;
-      derivative += fnp * coefficients[1];
-    }
-    float t0 = 1.0f, t1 = x;
-    float u0 = 1.0f, u1 = 2.0f * x;
-    for (int k = 2; k <= basis; ++k) {
-      const float t2 = 2.0f * x * t1 - t0;
-      fn = (t2 + 1.0f) * half_fc;
-      weight += fn * coefficients[k];
+    if (basis > 0) {
+      const float offset = r_scaled - 1.0f;
+      const float x = 2.0f * offset * offset - 1.0f;
+      const float half_fc = 0.5f * fc;
+      float fn = (x + 1.0f) * half_fc;
+      weight += fn * coefficients[1];
       if constexpr (NeedDeriv) {
-        const float fn0 = (t2 + 1.0f) * 0.5f;
-        float fnp = k * u1 * 2.0f * offset * inverse;
-        fnp = fnp * fc + fn0 * fcp;
-        derivative += fnp * coefficients[k];
-        const float u2 = 2.0f * x * u1 - u0;
-        u0 = u1;
-        u1 = u2;
+        const float fn0 = (x + 1.0f) * 0.5f;
+        const float fnp = 2.0f * offset * fc + fn0 * dfc_dx;
+        derivative += fnp * coefficients[1];
       }
-      t0 = t1;
-      t1 = t2;
+      float t0 = 1.0f, t1 = x;
+      float u0 = 1.0f, u1 = 2.0f * x;
+      for (int k = 2; k <= basis; ++k) {
+        const float t2 = 2.0f * x * t1 - t0;
+        fn = (t2 + 1.0f) * half_fc;
+        weight += fn * coefficients[k];
+        if constexpr (NeedDeriv) {
+          const float fn0 = (t2 + 1.0f) * 0.5f;
+          float fnp = static_cast<float>(k) * u1 * 2.0f * offset;
+          fnp = fnp * fc + fn0 * dfc_dx;
+          derivative += fnp * coefficients[k];
+          const float u2 = 2.0f * x * u1 - u0;
+          u0 = u1;
+          u1 = u2;
+        }
+        t0 = t1;
+        t1 = t2;
+      }
     }
   } else {
     float fn[17], fnp[17];
-    radial_basis(basis, inverse, distance, fc, fcp, fn, fnp);
+    radial_basis_scaled(basis, r_scaled, fc, dfc_dx, fn, fnp);
     const float* coeff_c = mix + (pair * channels + c) * (basis + 1);
     for (int k = 0; k <= basis; ++k) {
       weight += fn[k] * coeff_c[k];
       if constexpr (NeedDeriv) derivative += fnp[k] * coeff_c[k];
     }
+  }
+  if constexpr (NeedDeriv) {
+    derivative /= cutoff;
   }
 }
 
@@ -792,9 +751,13 @@ __device__ __forceinline__ void radial_fused3_contracted(
     const float* __restrict__ angular,
     float w[3],
     float dw[3]) {
-  const float inverse = 1.0f / cutoff;
-  float fc = 0.0f, fcp = 0.0f;
-  find_fc_and_fcp(cutoff, inverse, distance, fc, fcp);
+  if (distance >= cutoff) {
+    w[0] = w[1] = w[2] = 0.0f;
+    dw[0] = dw[1] = dw[2] = 0.0f;
+    return;
+  }
+  float r_scaled = 0.0f, fc = 0.0f, dfc_dx = 0.0f;
+  find_fc_and_scaled_fcp(cutoff, distance, r_scaled, fc, dfc_dx);
   const int stride = basis + 1;
   const float* c0 = angular + (pair * 3 + 0) * stride;
   const float* c1 = angular + (pair * 3 + 1) * stride;
@@ -802,41 +765,46 @@ __device__ __forceinline__ void radial_fused3_contracted(
   w[0] = fc * c0[0];
   w[1] = fc * c1[0];
   w[2] = fc * c2[0];
-  dw[0] = fcp * c0[0];
-  dw[1] = fcp * c1[0];
-  dw[2] = fcp * c2[0];
-  if (basis == 0) return;
-  const float offset = distance * inverse - 1.0f;
-  const float x = 2.0f * offset * offset - 1.0f;
-  const float half_fc = 0.5f * fc;
-  const float fn0_1 = (x + 1.0f) * 0.5f;
-  const float fn_1 = fn0_1 * fc;
-  const float fnp_1 = 2.0f * offset * inverse * fc + fn0_1 * fcp;
-  w[0] += fn_1 * c0[1];
-  w[1] += fn_1 * c1[1];
-  w[2] += fn_1 * c2[1];
-  dw[0] += fnp_1 * c0[1];
-  dw[1] += fnp_1 * c1[1];
-  dw[2] += fnp_1 * c2[1];
-  float t0 = 1.0f, t1 = x;
-  float u0 = 1.0f, u1 = 2.0f * x;
-  for (int k = 2; k <= basis; ++k) {
-    const float t2 = 2.0f * x * t1 - t0;
-    const float fn0 = (t2 + 1.0f) * 0.5f;
-    const float fn = (t2 + 1.0f) * half_fc;
-    const float fnp = (k * u1 * 2.0f * offset * inverse) * fc + fn0 * fcp;
-    w[0] += fn * c0[k];
-    w[1] += fn * c1[k];
-    w[2] += fn * c2[k];
-    dw[0] += fnp * c0[k];
-    dw[1] += fnp * c1[k];
-    dw[2] += fnp * c2[k];
-    const float u2 = 2.0f * x * u1 - u0;
-    u0 = u1;
-    u1 = u2;
-    t0 = t1;
-    t1 = t2;
+  dw[0] = dfc_dx * c0[0];
+  dw[1] = dfc_dx * c1[0];
+  dw[2] = dfc_dx * c2[0];
+  if (basis > 0) {
+    const float offset = r_scaled - 1.0f;
+    const float x = 2.0f * offset * offset - 1.0f;
+    const float half_fc = 0.5f * fc;
+    const float fn0_1 = (x + 1.0f) * 0.5f;
+    const float fn_1 = fn0_1 * fc;
+    const float fnp_1 = 2.0f * offset * fc + fn0_1 * dfc_dx;
+    w[0] += fn_1 * c0[1];
+    w[1] += fn_1 * c1[1];
+    w[2] += fn_1 * c2[1];
+    dw[0] += fnp_1 * c0[1];
+    dw[1] += fnp_1 * c1[1];
+    dw[2] += fnp_1 * c2[1];
+    float t0 = 1.0f, t1 = x;
+    float u0 = 1.0f, u1 = 2.0f * x;
+    for (int k = 2; k <= basis; ++k) {
+      const float t2 = 2.0f * x * t1 - t0;
+      const float fn0 = (t2 + 1.0f) * 0.5f;
+      const float fn = (t2 + 1.0f) * half_fc;
+      const float fnp =
+          (static_cast<float>(k) * u1 * 2.0f * offset) * fc + fn0 * dfc_dx;
+      w[0] += fn * c0[k];
+      w[1] += fn * c1[k];
+      w[2] += fn * c2[k];
+      dw[0] += fnp * c0[k];
+      dw[1] += fnp * c1[k];
+      dw[2] += fnp * c2[k];
+      const float u2 = 2.0f * x * u1 - u0;
+      u0 = u1;
+      u1 = u2;
+      t0 = t1;
+      t1 = t2;
+    }
   }
+  dw[0] /= cutoff;
+  dw[1] /= cutoff;
+  dw[2] /= cutoff;
 }
 
 template<class Layout, bool CenterVirial = false, bool FactorCenter = true, int BlockSize = 64>
@@ -1175,12 +1143,20 @@ __device__ __forceinline__ void radial_fused_chunk(
     const float* __restrict__ angular,
     float w[MaxChunk],
     float dw[MaxChunk]) {
-  const float inverse = 1.0f / cutoff;
-  float fc = 0.0f, fcp = 0.0f;
+  if (distance >= cutoff) {
+    #pragma unroll
+    for (int k = 0; k < MaxChunk; ++k) {
+      w[k] = 0.0f;
+      if constexpr (NeedDeriv) dw[k] = 0.0f;
+    }
+    return;
+  }
+  float r_scaled = 0.0f, fc = 0.0f, dfc_dx = 0.0f;
   if constexpr (NeedDeriv) {
-    find_fc_and_fcp(cutoff, inverse, distance, fc, fcp);
+    find_fc_and_scaled_fcp(cutoff, distance, r_scaled, fc, dfc_dx);
   } else {
-    fc = find_fc_only(cutoff, inverse, distance);
+    r_scaled = distance / cutoff;
+    fc = find_fc_only_scaled(r_scaled);
   }
   const int stride = basis + 1;
   const float* base_ptr = angular + (pair * channels + c_base) * stride;
@@ -1188,48 +1164,57 @@ __device__ __forceinline__ void radial_fused_chunk(
   for (int k = 0; k < MaxChunk; ++k) {
     if (k < chunk_c) {
       w[k] = fc * base_ptr[k * stride];
-      if constexpr (NeedDeriv) dw[k] = fcp * base_ptr[k * stride];
+      if constexpr (NeedDeriv) dw[k] = dfc_dx * base_ptr[k * stride];
     } else {
       w[k] = 0.0f;
       if constexpr (NeedDeriv) dw[k] = 0.0f;
     }
   }
-  if (basis == 0) return;
-  const float offset = distance * inverse - 1.0f;
-  const float x = 2.0f * offset * offset - 1.0f;
-  const float half_fc = 0.5f * fc;
-  const float fn0_1 = (x + 1.0f) * 0.5f;
-  const float fn_1 = fn0_1 * fc;
-  const float fnp_1 = NeedDeriv ? (2.0f * offset * inverse * fc + fn0_1 * fcp) : 0.0f;
-  #pragma unroll
-  for (int k = 0; k < MaxChunk; ++k) {
-    if (k < chunk_c) {
-      w[k] += fn_1 * base_ptr[k * stride + 1];
-      if constexpr (NeedDeriv) dw[k] += fnp_1 * base_ptr[k * stride + 1];
-    }
-  }
-  float t0 = 1.0f, t1 = x;
-  float u0 = 1.0f, u1 = 2.0f * x;
-  for (int b = 2; b <= basis; ++b) {
-    const float t2 = 2.0f * x * t1 - t0;
-    const float fn0 = (t2 + 1.0f) * 0.5f;
-    const float fn = (t2 + 1.0f) * half_fc;
-    float fnp = 0.0f;
-    if constexpr (NeedDeriv) {
-      fnp = (b * u1 * 2.0f * offset * inverse) * fc + fn0 * fcp;
-      const float u2 = 2.0f * x * u1 - u0;
-      u0 = u1;
-      u1 = u2;
-    }
+  if (basis > 0) {
+    const float offset = r_scaled - 1.0f;
+    const float x = 2.0f * offset * offset - 1.0f;
+    const float half_fc = 0.5f * fc;
+    const float fn0_1 = (x + 1.0f) * 0.5f;
+    const float fn_1 = fn0_1 * fc;
+    const float fnp_1 = NeedDeriv ? (2.0f * offset * fc + fn0_1 * dfc_dx) : 0.0f;
     #pragma unroll
     for (int k = 0; k < MaxChunk; ++k) {
       if (k < chunk_c) {
-        w[k] += fn * base_ptr[k * stride + b];
-        if constexpr (NeedDeriv) dw[k] += fnp * base_ptr[k * stride + b];
+        w[k] += fn_1 * base_ptr[k * stride + 1];
+        if constexpr (NeedDeriv) dw[k] += fnp_1 * base_ptr[k * stride + 1];
       }
     }
-    t0 = t1;
-    t1 = t2;
+    float t0 = 1.0f, t1 = x;
+    float u0 = 1.0f, u1 = 2.0f * x;
+    for (int b = 2; b <= basis; ++b) {
+      const float t2 = 2.0f * x * t1 - t0;
+      const float fn0 = (t2 + 1.0f) * 0.5f;
+      const float fn = (t2 + 1.0f) * half_fc;
+      float fnp = 0.0f;
+      if constexpr (NeedDeriv) {
+        fnp = (static_cast<float>(b) * u1 * 2.0f * offset) * fc + fn0 * dfc_dx;
+        const float u2 = 2.0f * x * u1 - u0;
+        u0 = u1;
+        u1 = u2;
+      }
+      #pragma unroll
+      for (int k = 0; k < MaxChunk; ++k) {
+        if (k < chunk_c) {
+          w[k] += fn * base_ptr[k * stride + b];
+          if constexpr (NeedDeriv) dw[k] += fnp * base_ptr[k * stride + b];
+        }
+      }
+      t0 = t1;
+      t1 = t2;
+    }
+  }
+  if constexpr (NeedDeriv) {
+    #pragma unroll
+    for (int k = 0; k < MaxChunk; ++k) {
+      if (k < chunk_c) {
+        dw[k] /= cutoff;
+      }
+    }
   }
 }
 

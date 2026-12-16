@@ -1,5 +1,6 @@
 #include "angular_harmonics.cuh"
 #include "device_operations.hpp"
+#include "radial_basis_device.cuh"
 #include "simulation_box_device.cuh"
 
 #include <cuda_runtime.h>
@@ -12,7 +13,6 @@
 namespace nep_adapters::cuda_backend {
 namespace {
 
-constexpr float kPi = 3.1415927f;
 constexpr int kPreferredDescriptorBlockSize = 128;
 constexpr int kMaxRadialBasisCount = 17;
 
@@ -21,13 +21,6 @@ void check_cuda(cudaError_t status, const char* message) {
     throw std::runtime_error(
         std::string(message) + ": " + cudaGetErrorString(status));
   }
-}
-
-__device__ __forceinline__ float angular_cutoff(float rc, float rcinv, float r) {
-  if (r >= rc) {
-    return 0.0f;
-  }
-  return 0.5f * cosf(kPi * r * rcinv) + 0.5f;
 }
 
 void require(bool condition, const char* message) {
@@ -335,7 +328,6 @@ __device__ __forceinline__ void build_structural_descriptor_core(
       const int type2 = types[neighbor];
       const float cutoff_radial =
           cutoff_radial_pair[type1 * num_types + type2];
-      const float radial_rcinv = 1.0f / cutoff_radial;
       if (type2 != radial_run_type) {
         if (radial_run_type >= 0) {
           flush_radial_type_run(
@@ -372,10 +364,10 @@ __device__ __forceinline__ void build_structural_descriptor_core(
       if (r >= cutoff_radial) {
         continue;
       }
-      const float fc = angular_cutoff(cutoff_radial, radial_rcinv, r);
-      const float x = 2.0f * (r * radial_rcinv - 1.0f) *
-                          (r * radial_rcinv - 1.0f) -
-                      1.0f;
+      const float r_scaled = r / cutoff_radial;
+      const float fc = radial_basis::cutoff_value_from_scaled(r_scaled);
+      const float u = r_scaled - 1.0f;
+      const float x = 2.0f * u * u - 1.0f;
       const float half_fc = 0.5f * fc;
       float t_minus_2 = 1.0f;
       float t_minus_1 = x;
@@ -459,7 +451,6 @@ __device__ __forceinline__ void build_structural_descriptor_core(
       }
       const int type_pair = type1 * num_types + type2;
       const float cutoff_angular = cutoff_angular_pair[type_pair];
-      const float angular_rcinv = 1.0f / cutoff_angular;
       float dx = 0.0f;
       float dy = 0.0f;
       float dz = 0.0f;
@@ -484,14 +475,14 @@ __device__ __forceinline__ void build_structural_descriptor_core(
         dz = f12z[offset];
         r = r12_angular[offset];
       }
-      if (r <= 0.0f) {
+      if (r <= 0.0f || r >= cutoff_angular) {
         continue;
       }
 
-      const float fc = angular_cutoff(cutoff_angular, angular_rcinv, r);
-      const float x = 2.0f * (r * angular_rcinv - 1.0f) *
-                          (r * angular_rcinv - 1.0f) -
-                      1.0f;
+      const float r_scaled = r / cutoff_angular;
+      const float fc = radial_basis::cutoff_value_from_scaled(r_scaled);
+      const float u = r_scaled - 1.0f;
+      const float x = 2.0f * u * u - 1.0f;
       const float half_fc = 0.5f * fc;
       float gn[AngularOrderTile] = {0.0f};
       float t_minus_2 = 1.0f;
@@ -1051,7 +1042,6 @@ __global__ void build_descriptor_core_subwarp(
     const int neighbor = nl_radial[atom + atom_stride * slot];
     const int type2 = types[neighbor];
     const float cutoff_radial = cutoff_radial_pair[type1 * num_types + type2];
-    const float radial_rcinv = 1.0f / cutoff_radial;
     if (type2 != radial_run_type) {
       if (radial_run_type >= 0) {
         const int type_pair = type1 * num_types + radial_run_type;
@@ -1094,8 +1084,9 @@ __global__ void build_descriptor_core_subwarp(
     if (r >= cutoff_radial) {
       continue;
     }
-    const float fc = angular_cutoff(cutoff_radial, radial_rcinv, r);
-    const float u = r * radial_rcinv - 1.0f;
+    const float r_scaled = r / cutoff_radial;
+    const float fc = radial_basis::cutoff_value_from_scaled(r_scaled);
+    const float u = r_scaled - 1.0f;
     const float x = 2.0f * u * u - 1.0f;
     const float half_fc = 0.5f * fc;
     float t_minus_2 = 1.0f;
@@ -1196,7 +1187,6 @@ __global__ void build_descriptor_core_subwarp(
         const int type2 = types[neighbor];
         const int type_pair = type1 * num_types + type2;
         const float cutoff_angular = cutoff_angular_pair[type_pair];
-        const float angular_rcinv = 1.0f / cutoff_angular;
         float dx = 0.0f;
         float dy = 0.0f;
         float dz = 0.0f;
@@ -1226,8 +1216,9 @@ __global__ void build_descriptor_core_subwarp(
           x12 = dx * rinv;
           y12 = dy * rinv;
           z12 = dz * rinv;
-          const float fc = angular_cutoff(cutoff_angular, angular_rcinv, r);
-          const float u = r * angular_rcinv - 1.0f;
+          const float r_scaled = r / cutoff_angular;
+          const float fc = radial_basis::cutoff_value_from_scaled(r_scaled);
+          const float u = r_scaled - 1.0f;
           const float x = 2.0f * u * u - 1.0f;
           const float half_fc = 0.5f * fc;
           float t_minus_2 = 1.0f;

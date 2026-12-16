@@ -1,4 +1,5 @@
 #include "device_operations.hpp"
+#include "radial_basis_device.cuh"
 #include "simulation_box_device.cuh"
 
 #include <cuda_runtime.h>
@@ -11,7 +12,6 @@
 namespace nep_adapters::cuda_backend {
 namespace {
 
-constexpr float kPi = 3.1415927f;
 constexpr float kCoulomb = 14.399645f;
 
 void check_cuda(cudaError_t status, const char* message) {
@@ -33,17 +33,7 @@ __device__ __forceinline__ void find_fc_and_fcp_zbl(
     float r,
     float& fc,
     float& fcp) {
-  if (r < inner) {
-    fc = 1.0f;
-    fcp = 0.0f;
-  } else if (r < outer) {
-    const float factor = kPi / (outer - inner);
-    fc = 0.5f * cosf(factor * (r - inner)) + 0.5f;
-    fcp = -0.5f * sinf(factor * (r - inner)) * factor;
-  } else {
-    fc = 0.0f;
-    fcp = 0.0f;
-  }
+  radial_basis::zbl_cutoff_value_and_derivative(inner, outer, r, fc, fcp);
 }
 
 __device__ __forceinline__ void add_phi_zbl(

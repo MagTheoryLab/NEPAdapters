@@ -1,5 +1,6 @@
 #include "angular_harmonics.cuh"
 #include "device_operations.hpp"
+#include "radial_basis_device.cuh"
 #include "simulation_box_device.cuh"
 
 #include <cuda_runtime.h>
@@ -11,7 +12,6 @@
 namespace nep_adapters::cuda_backend {
 namespace {
 
-constexpr float kPi = 3.1415927f;
 constexpr int kAngularForceThreads = 32;
 // Only L <= 4 has cross-component derivatives that require shared staging.
 constexpr int kCoupledComponents = 24;
@@ -26,24 +26,6 @@ void check_cuda(cudaError_t status, const char* message) {
 void require(bool condition, const char* message) {
   if (!condition) {
     throw std::runtime_error(message);
-  }
-}
-
-__device__ __forceinline__ void find_fc_and_fcp(
-    float rc,
-    float rcinv,
-    float r,
-    float& fc,
-    float& fcp) {
-  if (r < rc) {
-    const float arg = kPi * (r * rcinv);
-    float s, c;
-    sincosf(arg, &s, &c);
-    fc = 0.5f * c + 0.5f;
-    fcp = -1.5707963f * s * rcinv;
-  } else {
-    fc = 0.0f;
-    fcp = 0.0f;
   }
 }
 
@@ -849,7 +831,6 @@ template <int NCount, typename Coefficients>
 __device__ __forceinline__ void evaluate_angular_radial_response(
     int basis_count,
     float cutoff_angular,
-    float rcinv,
     float r,
     const Coefficients& coefficients,
     float (&gn)[NCount],
@@ -857,14 +838,16 @@ __device__ __forceinline__ void evaluate_angular_radial_response(
   if (r >= cutoff_angular) {
     return;
   }
+  float r_scaled = 0.0f;
   float fc = 0.0f;
-  float fcp = 0.0f;
-  find_fc_and_fcp(cutoff_angular, rcinv, r, fc, fcp);
+  float dfc_dx = 0.0f;
+  radial_basis::cutoff_value_and_scaled_derivative(
+      cutoff_angular, r, r_scaled, fc, dfc_dx);
   accumulate_angular_radial_basis<NCount>(
       basis_count,
       0,
       fc,
-      fcp,
+      dfc_dx,
       coefficients,
       gn,
       gnp);
@@ -872,11 +855,10 @@ __device__ __forceinline__ void evaluate_angular_radial_response(
     return;
   }
 
-  const float r_scaled = r * rcinv;
   const float radial_offset = r_scaled - 1.0f;
   const float x = 2.0f * radial_offset * radial_offset - 1.0f;
   float fn = (x + 1.0f) * 0.5f;
-  float fnp = 2.0f * radial_offset * rcinv * fc + fn * fcp;
+  float fnp = 2.0f * radial_offset * fc + fn * dfc_dx;
   fn *= fc;
   accumulate_angular_radial_basis<NCount>(
       basis_count,
@@ -894,8 +876,8 @@ __device__ __forceinline__ void evaluate_angular_radial_response(
   for (int k = 2; k < basis_count; ++k) {
     const float t2 = 2.0f * x * t1 - t0;
     fn = (t2 + 1.0f) * 0.5f;
-    fnp = k * u1 * 2.0f * radial_offset * rcinv;
-    fnp = fnp * fc + fn * fcp;
+    fnp = static_cast<float>(k) * u1 * 2.0f * radial_offset;
+    fnp = fnp * fc + fn * dfc_dx;
     fn *= fc;
     accumulate_angular_radial_basis<NCount>(
         basis_count,
@@ -1360,6 +1342,7 @@ __global__ void accumulate_angular_forces_pull_tile(
     int neighbor = atom;
     float r = 1.0f;
     float rinv = 1.0f;
+    float cutoff_angular = 1.0f;
     float x12 = 1.0f;
     float y12 = 0.0f;
     float z12 = 0.0f;
@@ -1382,16 +1365,14 @@ __global__ void accumulate_angular_forces_pull_tile(
         unit[2] = z12 * rinv;
 
         const int type2 = types[neighbor];
-        const float cutoff_angular =
+        cutoff_angular =
             cutoff_angular_pair[type1 * num_types + type2];
-        const float cutoff_rcinv = 1.0f / cutoff_angular;
         if (use_center_grouping) {
           const CenterMajorAngularCoefficients coefficients{
               center_coefficients, num_types, type2};
           evaluate_angular_radial_response<NCount>(
               basis_count,
               cutoff_angular,
-              cutoff_rcinv,
               r,
               coefficients,
               gn,
@@ -1404,7 +1385,6 @@ __global__ void accumulate_angular_forces_pull_tile(
           evaluate_angular_radial_response<NCount>(
               basis_count,
               cutoff_angular,
-              cutoff_rcinv,
               r,
               coefficients,
               gn,
@@ -1487,12 +1467,13 @@ __global__ void accumulate_angular_forces_pull_tile(
       }
     }
 
+    const float radial_deriv = radial_sum / cutoff_angular;
     const float projection =
         grad_sum[0] * unit[0] + grad_sum[1] * unit[1] + grad_sum[2] * unit[2];
     const float f12[3] = {
-        radial_sum * unit[0] + (grad_sum[0] - unit[0] * projection) * rinv,
-        radial_sum * unit[1] + (grad_sum[1] - unit[1] * projection) * rinv,
-        radial_sum * unit[2] + (grad_sum[2] - unit[2] * projection) * rinv,
+        radial_deriv * unit[0] + (grad_sum[0] - unit[0] * projection) * rinv,
+        radial_deriv * unit[1] + (grad_sum[1] - unit[1] * projection) * rinv,
+        radial_deriv * unit[2] + (grad_sum[2] - unit[2] * projection) * rinv,
     };
 
     if (active_edge) {

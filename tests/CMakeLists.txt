@@ -67,6 +67,24 @@ set_tests_properties(nep_adapters_virial_order_test PROPERTIES
   LABELS "contract;virial")
 
 add_executable(
+  nep_adapters_cuda_radial_basis_bias_test
+  test_cuda_radial_basis_bias.cpp)
+target_include_directories(
+  nep_adapters_cuda_radial_basis_bias_test
+  PRIVATE
+    "${PROJECT_SOURCE_DIR}/engines/cuda")
+target_compile_features(
+  nep_adapters_cuda_radial_basis_bias_test
+  PRIVATE
+    cxx_std_17)
+add_test(
+  NAME nep_adapters_cuda_radial_basis_bias_test
+  COMMAND nep_adapters_cuda_radial_basis_bias_test)
+set_tests_properties(
+  nep_adapters_cuda_radial_basis_bias_test PROPERTIES
+  LABELS "contract;cuda_host;virial;radial_basis")
+
+add_executable(
   nep_adapters_kokkos_view_stride_contract_test
   test_kokkos_view_strides.cpp)
 target_include_directories(

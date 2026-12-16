@@ -1,5 +1,6 @@
 /* Adapted from GPUMD 73f6b09. SPDX-License-Identifier: LGPL-3.0-or-later */
 #pragma once
+#include "radial_basis_device.cuh"
 #include "simulation_box_device.cuh"
 #include "spin_md_projection.hpp"
 #include <type_traits>
@@ -246,84 +247,81 @@ __device__ __forceinline__ void displacement(
   r[1] = static_cast<Real>(positions[n + j] - positions[n + i]);
   r[2] = static_cast<Real>(positions[2 * n + j] - positions[2 * n + i]);
 }
-__device__ __forceinline__ void find_fc_and_fcp(
+static __device__ __host__ __forceinline__ void find_fc_and_scaled_fcp(
     float rc,
-    float rcinv,
     float r,
+    float& r_scaled,
     float& fc,
-    float& fcp) {
-  if (r < rc) {
-    const float x = r * rcinv;
-    fc = 0.5f * cosf(3.14159265358979323846f * x) + 0.5f;
-    fcp = -1.5707963f * sinf(3.14159265358979323846f * x) * rcinv;
-  } else {
-    fc = 0.0f;
-    fcp = 0.0f;
-  }
+    float& dfc_dx) {
+  cuda_backend::radial_basis::cutoff_value_and_scaled_derivative(
+      rc, r, r_scaled, fc, dfc_dx);
 }
 
-static __device__ __host__ __forceinline__ void
-find_fc_and_fcp(double rc, double rcinv, double d12, double& fc, double& fcp)
+static __device__ __host__ __forceinline__ void find_fc_and_scaled_fcp(
+    double rc,
+    double d12,
+    double& r_scaled,
+    double& fc,
+    double& dfc_dx)
 {
   if (d12 < rc) {
-    const double pi = 3.14159265358979323846;
-    const double phase = pi * d12 * rcinv;
+    r_scaled = d12 / rc;
+    const double phase = cuda_backend::radial_basis::kPiDouble * r_scaled;
     fc = 0.5 * (1.0 + cos(phase));
-    fcp = -0.5 * pi * rcinv * sin(phase);
+    dfc_dx = -0.5 * cuda_backend::radial_basis::kPiDouble * sin(phase);
   } else {
-    fc = fcp = 0.0;
+    r_scaled = 1.0;
+    fc = dfc_dx = 0.0;
   }
 }
 
 template <typename Real, class Consume>
-static __device__ __host__ __forceinline__ void for_each_radial_basis(
+static __device__ __host__ __forceinline__ void for_each_radial_basis_scaled(
   const int n_max,
-  const Real rcinv,
-  const Real d12,
+  const Real r_scaled,
   const Real fc12,
-  const Real fcp12,
+  const Real dfc_dx,
   Consume consume)
 {
-  Real d12_mul_rcinv = d12 * rcinv;
-  Real x = 2.0f * (d12_mul_rcinv - 1.0f) * (d12_mul_rcinv - 1.0f) - 1.0f;
-  consume(0, fc12, fcp12);
+  const Real offset = r_scaled - Real(1);
+  const Real x = Real(2) * offset * offset - Real(1);
+  consume(0, fc12, dfc_dx);
   if (n_max == 0)
     return;
-  consume(1, (x + 1.0f) * 0.5f * fc12,
-          2.0f * (d12_mul_rcinv - 1.0f) * rcinv * fc12 + (x + 1.0f) * 0.5f * fcp12);
-  Real u0 = 1.0f;
-  Real u1 = 2.0f * x;
+  consume(1, (x + Real(1)) * Real(0.5) * fc12,
+          Real(2) * offset * fc12 + (x + Real(1)) * Real(0.5) * dfc_dx);
+  Real u0 = Real(1);
+  Real u1 = Real(2) * x;
   Real u2;
-  Real fn_m_minus_2 = 1.0f;
+  Real fn_m_minus_2 = Real(1);
   Real fn_m_minus_1 = x;
   for (int m = 2; m <= n_max; ++m) {
-    Real fn_tmp1 = 2.0f * x * fn_m_minus_1 - fn_m_minus_2;
+    Real fn_tmp1 = Real(2) * x * fn_m_minus_1 - fn_m_minus_2;
     fn_m_minus_2 = fn_m_minus_1;
     fn_m_minus_1 = fn_tmp1;
-    Real fnp_tmp = m * u1;
-    u2 = 2.0f * x * u1 - u0;
+    Real fnp_tmp = Real(m) * u1;
+    u2 = Real(2) * x * u1 - u0;
     u0 = u1;
     u1 = u2;
 
-    Real fn_tmp2 = (fn_tmp1 + 1.0f) * 0.5f;
+    Real fn_tmp2 = (fn_tmp1 + Real(1)) * Real(0.5);
     consume(m, fn_tmp2 * fc12,
-            (fnp_tmp * 2.0f * (d12 * rcinv - 1.0f) * rcinv) * fc12 + fn_tmp2 * fcp12);
+            (fnp_tmp * Real(2) * offset) * fc12 + fn_tmp2 * dfc_dx);
   }
 }
 
 template <typename Real>
-static __device__ __host__ __forceinline__ void find_fn_and_fnp(
+static __device__ __host__ __forceinline__ void find_fn_and_fnp_scaled(
   const int n_max,
-  const Real rcinv,
-  const Real d12,
+  const Real r_scaled,
   const Real fc12,
-  const Real fcp12,
+  const Real dfc_dx,
   Real* fn,
-  Real* fnp)
+  Real* dfn_dx)
 {
-  for_each_radial_basis(n_max, rcinv, d12, fc12, fcp12, [&](int k, Real f, Real df) {
+  for_each_radial_basis_scaled(n_max, r_scaled, fc12, dfc_dx, [&](int k, Real f, Real df) {
     fn[k] = f;
-    fnp[k] = df;
+    dfn_dx[k] = df;
   });
 }
 
@@ -339,9 +337,9 @@ __device__ inline void radial(
   Real& weight,
   Real& derivative)
 {
-  Real fc, fcp;
-  const Real inv = Real(1) / cutoff;
-  find_fc_and_fcp(Real(cutoff), inv, distance, fc, fcp);
+  const Real rc = Real(cutoff);
+  Real r_scaled, fc, dfc_dx;
+  find_fc_and_scaled_fcp(rc, distance, r_scaled, fc, dfc_dx);
   weight = derivative = 0;
   const Real* mix = coefficients + (pair * channels + c) * (basis + 1);
   auto accumulate = [&](int k, Real f, Real df) {
@@ -349,13 +347,14 @@ __device__ inline void radial(
     derivative += df * mix[k];
   };
   if (StageBasis) {
-    Real fn[17], fnp[17];
-    find_fn_and_fnp(basis, inv, distance, fc, fcp, fn, fnp);
+    Real fn[17], dfn_dx[17];
+    find_fn_and_fnp_scaled(basis, r_scaled, fc, dfc_dx, fn, dfn_dx);
     for (int k = 0; k <= basis; ++k)
-      accumulate(k, fn[k], fnp[k]);
+      accumulate(k, fn[k], dfn_dx[k]);
   } else {
-    for_each_radial_basis(basis, inv, distance, fc, fcp, accumulate);
+    for_each_radial_basis_scaled(basis, r_scaled, fc, dfc_dx, accumulate);
   }
+  derivative /= rc;
 }
 
 template <class Layout> struct CenterMomentRows : std::false_type {};
@@ -899,16 +898,18 @@ static __global__ void forces(
           derivatives[c] = edge.derivative;
         }
       } else {
-        Real fc, fcp;
-        const Real inv = Real(1) / cutoffs[pair];
-        find_fc_and_fcp(Real(cutoffs[pair]), inv, distance, fc, fcp);
-        for_each_radial_basis(basis, inv, distance, fc, fcp, [&](int k, Real f, Real df) {
+        const Real rc = Real(cutoffs[pair]);
+        Real r_scaled, fc, dfc_dx;
+        find_fc_and_scaled_fcp(rc, distance, r_scaled, fc, dfc_dx);
+        for_each_radial_basis_scaled(basis, r_scaled, fc, dfc_dx, [&](int k, Real f, Real df) {
           for (int c = 0; c < channel_count; ++c) {
             const Real mix = coefficients[(pair * v.channels + first_channel + c) * (basis + 1) + k];
             weights[c] += f * mix;
             derivatives[c] += df * mix;
           }
         });
+        for (int c = 0; c < channel_count; ++c)
+          derivatives[c] /= rc;
       }
       Real beta[Layout::spin_capacity] = {}, alpha[Layout::harmonic_capacity] = {};
       Real values[Layout::harmonic_capacity], radial_gradient = 0;

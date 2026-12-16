@@ -1,4 +1,5 @@
 #include "device_operations.hpp"
+#include "radial_basis_device.cuh"
 #include "simulation_box_device.cuh"
 
 #include <cuda_runtime.h>
@@ -15,7 +16,6 @@
 namespace nep_adapters::cuda_backend {
 namespace {
 
-constexpr float kPi = 3.1415927f;
 constexpr float kCoulomb = 14.399645f;
 constexpr int kMaxCachedRadialBasisDerivatives = 16;
 
@@ -32,68 +32,9 @@ void require(bool condition, const char* message) {
   }
 }
 
-__device__ __forceinline__ void find_fc_and_fcp(
-    float rc,
-    float rcinv,
-    float r,
-    float& fc,
-    float& fcp) {
-  if (r < rc) {
-    const float x = r * rcinv;
-    fc = 0.5f * cosf(kPi * x) + 0.5f;
-    fcp = -1.5707963f * sinf(kPi * x) * rcinv;
-  } else {
-    fc = 0.0f;
-    fcp = 0.0f;
-  }
-}
-
-__device__ __forceinline__ void find_fn_and_fnp(
-    int n,
-    float rcinv,
-    float r,
-    float fc,
-    float fcp,
-    float& fn,
-    float& fnp) {
-  if (n == 0) {
-    fn = fc;
-    fnp = fcp;
-    return;
-  }
-
-  const float r_scaled = r * rcinv;
-  const float x = 2.0f * (r_scaled - 1.0f) * (r_scaled - 1.0f) - 1.0f;
-  if (n == 1) {
-    fn = (x + 1.0f) * 0.5f;
-    fnp = 2.0f * (r_scaled - 1.0f) * rcinv * fc + fn * fcp;
-    fn *= fc;
-    return;
-  }
-
-  float t0 = 1.0f;
-  float t1 = x;
-  float t2 = x;
-  float u0 = 1.0f;
-  float u1 = 2.0f * x;
-  for (int m = 2; m <= n; ++m) {
-    t2 = 2.0f * x * t1 - t0;
-    t0 = t1;
-    t1 = t2;
-    const float u2 = 2.0f * x * u1 - u0;
-    u0 = u1;
-    u1 = u2;
-  }
-  fn = (t2 + 1.0f) * 0.5f;
-  fnp = n * u0 * 2.0f * (r_scaled - 1.0f) * rcinv;
-  fnp = fnp * fc + fn * fcp;
-  fn *= fc;
-}
-
 struct RadialDerivativeLadder {
   float fc = 0.0f;
-  float fcp = 0.0f;
-  float rcinv = 0.0f;
+  float dfc_dx = 0.0f;
   float radial_shift = 0.0f;
   float x = 0.0f;
   float t_minus_2 = 1.0f;
@@ -101,11 +42,11 @@ struct RadialDerivativeLadder {
   float u_minus_2 = 1.0f;
   float u_minus_1 = 0.0f;
 
-  __device__ __forceinline__ RadialDerivativeLadder(
-      float cutoff, float inverse_cutoff, float r)
-      : rcinv(inverse_cutoff) {
-    find_fc_and_fcp(cutoff, inverse_cutoff, r, fc, fcp);
-    radial_shift = r * inverse_cutoff - 1.0f;
+  __device__ __forceinline__ RadialDerivativeLadder(float cutoff, float r) {
+    float r_scaled = 0.0f;
+    radial_basis::cutoff_value_and_scaled_derivative(
+        cutoff, r, r_scaled, fc, dfc_dx);
+    radial_shift = r_scaled - 1.0f;
     x = 2.0f * radial_shift * radial_shift - 1.0f;
     t_minus_1 = x;
     u_minus_1 = 2.0f * x;
@@ -113,11 +54,11 @@ struct RadialDerivativeLadder {
 
   __device__ __forceinline__ float next(int k) {
     if (k == 0) {
-      return fcp;
+      return dfc_dx;
     }
     if (k == 1) {
       const float base = (x + 1.0f) * 0.5f;
-      return 2.0f * radial_shift * rcinv * fc + base * fcp;
+      return 2.0f * radial_shift * fc + base * dfc_dx;
     }
 
     const float t = 2.0f * x * t_minus_1 - t_minus_2;
@@ -125,8 +66,8 @@ struct RadialDerivativeLadder {
     t_minus_1 = t;
     const float base = (t + 1.0f) * 0.5f;
     float derivative =
-        static_cast<float>(k) * u_minus_1 * 2.0f * radial_shift * rcinv;
-    derivative = derivative * fc + base * fcp;
+        static_cast<float>(k) * u_minus_1 * 2.0f * radial_shift;
+    derivative = derivative * fc + base * dfc_dx;
 
     const float u = 2.0f * x * u_minus_1 - u_minus_2;
     u_minus_2 = u_minus_1;
@@ -141,17 +82,7 @@ __device__ __forceinline__ void find_fc_and_fcp_zbl(
     float r,
     float& fc,
     float& fcp) {
-  if (r < inner) {
-    fc = 1.0f;
-    fcp = 0.0f;
-  } else if (r < outer) {
-    const float factor = kPi / (outer - inner);
-    fc = 0.5f * cosf(factor * (r - inner)) + 0.5f;
-    fcp = -0.5f * sinf(factor * (r - inner)) * factor;
-  } else {
-    fc = 0.0f;
-    fcp = 0.0f;
-  }
+  radial_basis::zbl_cutoff_value_and_derivative(inner, outer, r, fc, fcp);
 }
 
 __device__ __forceinline__ void add_phi_zbl(
@@ -254,7 +185,6 @@ __global__ void accumulate_radial_forces(
     const int type2 = types[neighbor];
     const float cutoff_radial =
         cutoff_radial_pair[type1 * num_types + type2];
-    const float rcinv = 1.0f / cutoff_radial;
     float x12 = 0.0f;
     float y12 = 0.0f;
     float z12 = 0.0f;
@@ -272,56 +202,59 @@ __global__ void accumulate_radial_forces(
       continue;
     }
 
+    float r_scaled = 0.0f;
     float fc = 0.0f;
-    float fcp = 0.0f;
-    find_fc_and_fcp(cutoff_radial, rcinv, r, fc, fcp);
+    float dfc_dx = 0.0f;
+    radial_basis::cutoff_value_and_scaled_derivative(
+        cutoff_radial, r, r_scaled, fc, dfc_dx);
     float fnp_cache[kMaxCachedRadialBasisDerivatives];
     const bool cache_basis =
         basis_size_radial + 1 <= kMaxCachedRadialBasisDerivatives;
     if (cache_basis) {
       for (int k = 0; k <= basis_size_radial; ++k) {
         float fn = 0.0f;
-        float fnp = 0.0f;
-        find_fn_and_fnp(k, rcinv, r, fc, fcp, fn, fnp);
-        fnp_cache[k] = fnp;
+        float dfn_dx = 0.0f;
+        radial_basis::chebyshev_basis_scaled(
+            k, r_scaled, fc, dfc_dx, fn, dfn_dx);
+        fnp_cache[k] = dfn_dx;
       }
     }
     const float rinv = 1.0f / r;
-    float f12x = 0.0f;
-    float f12y = 0.0f;
-    float f12z = 0.0f;
-      float f21x = 0.0f;
-      float f21y = 0.0f;
-      float f21z = 0.0f;
+    float radial_scale12 = 0.0f;
+    float radial_scale21 = 0.0f;
 
     for (int n = 0; n <= n_max_radial; ++n) {
       float gnp12 = 0.0f;
       float gnp21 = 0.0f;
       for (int k = 0; k <= basis_size_radial; ++k) {
-        float fnp = 0.0f;
+        float dfn_dx = 0.0f;
         if (cache_basis) {
-          fnp = fnp_cache[k];
+          dfn_dx = fnp_cache[k];
         } else {
           float fn = 0.0f;
-          find_fn_and_fnp(k, rcinv, r, fc, fcp, fn, fnp);
+          radial_basis::chebyshev_basis_scaled(
+              k, r_scaled, fc, dfc_dx, fn, dfn_dx);
         }
         const int coefficient_base = n * (basis_size_radial + 1) + k;
-        gnp12 += fnp * descriptor_coefficients[
-                            (type1 * num_types + type2) * radial_basis_count +
-                            coefficient_base];
-        gnp21 += fnp * descriptor_coefficients[
-                            (type2 * num_types + type1) * radial_basis_count +
-                            coefficient_base];
+        gnp12 += dfn_dx * descriptor_coefficients[
+                              (type1 * num_types + type2) * radial_basis_count +
+                              coefficient_base];
+        gnp21 += dfn_dx * descriptor_coefficients[
+                              (type2 * num_types + type1) * radial_basis_count +
+                              coefficient_base];
       }
-      const float tmp12 = fp[atom + atom_stride * n] * gnp12 * rinv;
-      f12x += tmp12 * x12;
-      f12y += tmp12 * y12;
-      f12z += tmp12 * z12;
-      const float tmp21 = fp[neighbor + atom_stride * n] * gnp21 * rinv;
-      f21x -= tmp21 * x12;
-      f21y -= tmp21 * y12;
-      f21z -= tmp21 * z12;
+      radial_scale12 += fp[atom + atom_stride * n] * gnp12;
+      radial_scale21 += fp[neighbor + atom_stride * n] * gnp21;
     }
+
+    const float scale12 = (radial_scale12 / cutoff_radial) * rinv;
+    const float scale21 = (radial_scale21 / cutoff_radial) * rinv;
+    float f12x = scale12 * x12;
+    float f12y = scale12 * y12;
+    float f12z = scale12 * z12;
+    float f21x = -scale21 * x12;
+    float f21y = -scale21 * y12;
+    float f21z = -scale21 * z12;
 
     s_fx += f12x - f21x;
     s_fy += f12y - f21y;
@@ -468,7 +401,6 @@ __global__ void accumulate_qnep_radial_bec(
     const int type2 = types[neighbor];
     const float cutoff_radial =
         cutoff_radial_pair[type1 * num_types + type2];
-    const float rcinv = 1.0f / cutoff_radial;
     float x12 = 0.0f;
     float y12 = 0.0f;
     float z12 = 0.0f;
@@ -481,32 +413,33 @@ __global__ void accumulate_qnep_radial_bec(
         y12,
         z12);
     const float r = sqrtf(x12 * x12 + y12 * y12 + z12 * z12);
-    if (r <= 0.0f) {
+    if (r <= 0.0f || r >= cutoff_radial) {
       continue;
     }
+    float r_scaled = 0.0f;
     float fc = 0.0f;
-    float fcp = 0.0f;
-    find_fc_and_fcp(cutoff_radial, rcinv, r, fc, fcp);
+    float dfc_dx = 0.0f;
+    radial_basis::cutoff_value_and_scaled_derivative(
+        cutoff_radial, r, r_scaled, fc, dfc_dx);
     const float rinv = 1.0f / r;
-    float fx = 0.0f;
-    float fy = 0.0f;
-    float fz = 0.0f;
+    float radial_scale = 0.0f;
     for (int n = 0; n <= n_max_radial; ++n) {
       float gnp = 0.0f;
       for (int k = 0; k <= basis_size_radial; ++k) {
         float fn = 0.0f;
-        float fnp = 0.0f;
-        find_fn_and_fnp(k, rcinv, r, fc, fcp, fn, fnp);
+        float dfn_dx = 0.0f;
+        radial_basis::chebyshev_basis_scaled(
+            k, r_scaled, fc, dfc_dx, fn, dfn_dx);
         const int coefficient = n * (basis_size_radial + 1) + k;
-        gnp += fnp * descriptor_coefficients[
+        gnp += dfn_dx * descriptor_coefficients[
             (type1 * num_types + type2) * radial_basis_count + coefficient];
       }
-      const float scale =
-          charge_derivative[atom + atom_stride * n] * gnp * rinv;
-      fx += scale * x12;
-      fy += scale * y12;
-      fz += scale * z12;
+      radial_scale += charge_derivative[atom + atom_stride * n] * gnp;
     }
+    const float scale = (radial_scale / cutoff_radial) * rinv;
+    const float fx = scale * x12;
+    const float fy = scale * y12;
+    const float fz = scale * z12;
     add_bec_edge(
         atom, neighbor, atom_stride, x12, y12, z12, fx, fy, fz, bec_soa9);
   }
@@ -579,7 +512,6 @@ __global__ void accumulate_lammps_radial_forces(
     const int type2 = types[neighbor];
     const float cutoff_radial =
         cutoff_radial_pair[type1 * num_types + type2];
-    const float rcinv = 1.0f / cutoff_radial;
     if (type2 != pull_type) {
       for (int k = 0; k < basis_count; ++k) {
         radial_pull[k * blockDim.x] = 0.0f;
@@ -614,12 +546,12 @@ __global__ void accumulate_lammps_radial_forces(
     }
 
     const float rinv = 1.0f / r;
-    RadialDerivativeLadder ladder(cutoff_radial, rcinv, r);
+    RadialDerivativeLadder ladder(cutoff_radial, r);
     float radial_scale = 0.0f;
     for (int k = 0; k < basis_count; ++k) {
       radial_scale += ladder.next(k) * radial_pull[k * blockDim.x];
     }
-    radial_scale *= rinv;
+    radial_scale = (radial_scale / cutoff_radial) * rinv;
     const float f12x = radial_scale * x12;
     const float f12y = radial_scale * y12;
     const float f12z = radial_scale * z12;
@@ -938,7 +870,6 @@ __global__ void accumulate_lammps_radial_forces_subwarp(
     const int neighbor = nl_radial[pair_offset];
     const int type2 = types[neighbor];
     const float cutoff_radial = cutoff_radial_pair[type1 * num_types + type2];
-    const float rcinv = 1.0f / cutoff_radial;
     if (type2 != pull_type) {
 #pragma unroll
       for (int k = 0; k < kBasisCap; ++k) {
@@ -981,7 +912,7 @@ __global__ void accumulate_lammps_radial_forces_subwarp(
     }
 
     const float rinv = 1.0f / r;
-    RadialDerivativeLadder ladder(cutoff_radial, rcinv, r);
+    RadialDerivativeLadder ladder(cutoff_radial, r);
     float radial_scale = 0.0f;
 #pragma unroll
     for (int k = 0; k < kBasisCap; ++k) {
@@ -989,7 +920,7 @@ __global__ void accumulate_lammps_radial_forces_subwarp(
         radial_scale += ladder.next(k) * radial_pull[k];
       }
     }
-    radial_scale *= rinv;
+    radial_scale = (radial_scale / cutoff_radial) * rinv;
     const float f12x = radial_scale * x12;
     const float f12y = radial_scale * y12;
     const float f12z = radial_scale * z12;
@@ -1232,7 +1163,6 @@ __global__ void accumulate_radial_forces_batched(
     const int type2 = types[neighbor];
     const float cutoff_radial =
         cutoff_radial_pair[type1 * num_types + type2];
-    const float rcinv = 1.0f / cutoff_radial;
     float x12 = 0.0f;
     float y12 = 0.0f;
     float z12 = 0.0f;
@@ -1245,44 +1175,46 @@ __global__ void accumulate_radial_forces_batched(
         y12,
         z12);
     const float r = sqrtf(x12 * x12 + y12 * y12 + z12 * z12);
-    if (r <= 0.0f) {
+    if (r <= 0.0f || r >= cutoff_radial) {
       continue;
     }
 
+    float r_scaled = 0.0f;
     float fc = 0.0f;
-    float fcp = 0.0f;
-    find_fc_and_fcp(cutoff_radial, rcinv, r, fc, fcp);
+    float dfc_dx = 0.0f;
+    radial_basis::cutoff_value_and_scaled_derivative(
+        cutoff_radial, r, r_scaled, fc, dfc_dx);
     const float rinv = 1.0f / r;
-    float f12x = 0.0f;
-    float f12y = 0.0f;
-    float f12z = 0.0f;
-    float f21x = 0.0f;
-    float f21y = 0.0f;
-    float f21z = 0.0f;
+    float radial_scale12 = 0.0f;
+    float radial_scale21 = 0.0f;
 
     for (int n = 0; n <= n_max_radial; ++n) {
       float gnp12 = 0.0f;
       float gnp21 = 0.0f;
       for (int k = 0; k <= basis_size_radial; ++k) {
         float fn = 0.0f;
-        float fnp = 0.0f;
-        find_fn_and_fnp(k, rcinv, r, fc, fcp, fn, fnp);
+        float dfn_dx = 0.0f;
+        radial_basis::chebyshev_basis_scaled(
+            k, r_scaled, fc, dfc_dx, fn, dfn_dx);
         const int coefficient_base =
             (n * (basis_size_radial + 1) + k) * type_pairs;
-        gnp12 += fnp * descriptor_coefficients[
-                            coefficient_base + type1 * num_types + type2];
-        gnp21 += fnp * descriptor_coefficients[
-                            coefficient_base + type2 * num_types + type1];
+        gnp12 += dfn_dx * descriptor_coefficients[
+                              coefficient_base + type1 * num_types + type2];
+        gnp21 += dfn_dx * descriptor_coefficients[
+                              coefficient_base + type2 * num_types + type1];
       }
-      const float tmp12 = fp[atom + atom_stride * n] * gnp12 * rinv;
-      const float tmp21 = fp[neighbor + atom_stride * n] * gnp21 * rinv;
-      f12x += tmp12 * x12;
-      f12y += tmp12 * y12;
-      f12z += tmp12 * z12;
-      f21x -= tmp21 * x12;
-      f21y -= tmp21 * y12;
-      f21z -= tmp21 * z12;
+      radial_scale12 += fp[atom + atom_stride * n] * gnp12;
+      radial_scale21 += fp[neighbor + atom_stride * n] * gnp21;
     }
+
+    const float scale12 = (radial_scale12 / cutoff_radial) * rinv;
+    const float scale21 = (radial_scale21 / cutoff_radial) * rinv;
+    const float f12x = scale12 * x12;
+    const float f12y = scale12 * y12;
+    const float f12z = scale12 * z12;
+    const float f21x = -scale21 * x12;
+    const float f21y = -scale21 * y12;
+    const float f21z = -scale21 * z12;
 
     s_fx += f12x - f21x;
     s_fy += f12y - f21y;
