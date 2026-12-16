@@ -19,6 +19,7 @@ target_sources(nep_adapters_cuda PRIVATE
   internal_neighbor_builder.cu
   device_output.cu
   qnep_charge.cu
+  radial_basis_device.cuh
   radial_force.cu
   runtime_probe.cu
   spin_density.cu
