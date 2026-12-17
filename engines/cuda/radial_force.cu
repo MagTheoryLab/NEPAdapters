@@ -1,4 +1,5 @@
 #include "device_operations.hpp"
+#include "structure_dispatch.hpp"
 #include "radial_basis_device.cuh"
 #include "simulation_box_device.cuh"
 
@@ -763,8 +764,6 @@ constexpr int kRadialSubwarpWarpsPerBlock = 4;
 constexpr int kRadialSubwarpBlockSize = kRadialSubwarpWarpsPerBlock * 32;
 constexpr int kRadialSubwarpAtomsPerBlock =
     kRadialSubwarpWarpsPerBlock * kRadialSubwarpAtomsPerWarp;
-constexpr int kRadialSubwarpMaxN = 9;
-constexpr int kRadialSubwarpMaxBasis = 13;
 
 __device__ __forceinline__ float radial_subwarp4_sum(unsigned mask, float val) {
   val += __shfl_down_sync(mask, val, 16);
@@ -802,9 +801,9 @@ __global__ void accumulate_lammps_radial_forces_subwarp(
     double* __restrict__ force_soa3,
     double* __restrict__ virial_soa9) {
   static_assert(!(VirialToNeighbor && FloatVirialSink));
-  constexpr int kNRadCap = StaticNRad > 0 ? StaticNRad : kRadialSubwarpMaxN;
+  constexpr int kNRadCap = StaticNRad > 0 ? StaticNRad : structure::radial_orders;
   constexpr int kBasisCap =
-      StaticBasisRad > 0 ? StaticBasisRad : kRadialSubwarpMaxBasis;
+      StaticBasisRad > 0 ? StaticBasisRad : structure::radial_basis;
 
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
@@ -1500,8 +1499,8 @@ void accumulate_lammps_radial_forces_on_device(
   }
 
   const int basis_count = protocol.basis_size_radial + 1;
-  if (protocol.n_max_radial < kRadialSubwarpMaxN &&
-      basis_count <= kRadialSubwarpMaxBasis) {
+  const auto path = structure::radial_path(protocol);
+  if (path != structure::RadialPath::scalar) {
     const int subwarp_blocks =
         (atom_count + kRadialSubwarpAtomsPerBlock - 1) /
         kRadialSubwarpAtomsPerBlock;
@@ -1519,15 +1518,16 @@ void accumulate_lammps_radial_forces_on_device(
         constexpr bool kVirialToNeighbor =
             decltype(virial_to_neighbor_tag)::value;
         constexpr bool kFloatSink = decltype(float_sink_tag)::value;
-        if (protocol.n_max_radial == 4 && basis_count == 9) {
+        const auto launch_shape = [&](auto fixed_tag) {
+          constexpr bool fixed = decltype(fixed_tag)::value;
           accumulate_lammps_radial_forces_subwarp<
               kIncludeZbl,
               kAccumulateZblEnergy,
               kAccumulateVirial,
               kVirialToNeighbor,
               kFloatSink,
-              5,
-              9><<<subwarp_blocks, kRadialSubwarpBlockSize, 0, stream>>>(
+              fixed ? 5 : 0,
+              fixed ? 9 : 0><<<subwarp_blocks, kRadialSubwarpBlockSize, 0, stream>>>(
               atom_count,
               static_cast<int>(view.atom_capacity),
               protocol.num_types,
@@ -1548,35 +1548,11 @@ void accumulate_lammps_radial_forces_on_device(
               kFloatSink ? view.per_atom_virial_float_soa9 : nullptr,
               view.force_soa3,
               view.virial_soa9);
+        };
+        if (path == structure::RadialPath::fixed_4_8) {
+          launch_shape(std::true_type{});
         } else {
-          accumulate_lammps_radial_forces_subwarp<
-              kIncludeZbl,
-              kAccumulateZblEnergy,
-              kAccumulateVirial,
-              kVirialToNeighbor,
-              kFloatSink,
-              0,
-              0><<<subwarp_blocks, kRadialSubwarpBlockSize, 0, stream>>>(
-              atom_count,
-              static_cast<int>(view.atom_capacity),
-              protocol.num_types,
-              protocol.n_max_radial,
-              protocol.basis_size_radial,
-              model_view.cutoff_radial_pair,
-              kIncludeZbl ? static_cast<float>(protocol.zbl_inner) : 0.0f,
-              kIncludeZbl ? static_cast<float>(protocol.zbl_outer) : 0.0f,
-              box,
-              view.types,
-              kIncludeZbl ? model_view.atomic_numbers : nullptr,
-              view.positions_soa3,
-              view.nn_radial,
-              view.nl_radial_slot_major,
-              view.fp,
-              model_view.descriptor_coefficients_type_pair_major,
-              kAccumulateZblEnergy ? view.potential : nullptr,
-              kFloatSink ? view.per_atom_virial_float_soa9 : nullptr,
-              view.force_soa3,
-              view.virial_soa9);
+          launch_shape(std::false_type{});
         }
       };
       const auto launch_sw_outputs = [&](auto include_zbl_tag,

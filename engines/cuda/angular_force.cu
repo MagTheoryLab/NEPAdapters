@@ -1,5 +1,6 @@
 #include "angular_harmonics.cuh"
 #include "device_operations.hpp"
+#include "structure_dispatch.hpp"
 #include "radial_basis_device.cuh"
 #include "simulation_box_device.cuh"
 
@@ -1630,62 +1631,12 @@ void dispatch_angular_pull_tile_shape(
     const DeviceWorkspaceView& view,
     bool virial_to_neighbor,
     cudaStream_t stream) {
-  switch (protocol.n_max_angular) {
-    case 0:
-      launch_angular_pull_tile<
-          AccumulateVirial, FloatVirialSink, 1, 4, ExtendedAngular>(
-          protocol, atom_count, model_view, view,
-          virial_to_neighbor, stream);
-      break;
-    case 1:
-      launch_angular_pull_tile<
-          AccumulateVirial, FloatVirialSink, 2, 4, ExtendedAngular>(
-          protocol, atom_count, model_view, view,
-          virial_to_neighbor, stream);
-      break;
-    case 2:
-      launch_angular_pull_tile<
-          AccumulateVirial, FloatVirialSink, 3, 8, ExtendedAngular>(
-          protocol, atom_count, model_view, view,
-          virial_to_neighbor, stream);
-      break;
-    case 3:
-      launch_angular_pull_tile<
-          AccumulateVirial, FloatVirialSink, 4, 8, ExtendedAngular>(
-          protocol, atom_count, model_view, view,
-          virial_to_neighbor, stream);
-      break;
-    case 4:
-      launch_angular_pull_tile<
-          AccumulateVirial, FloatVirialSink, 5, 8, ExtendedAngular>(
-          protocol, atom_count, model_view, view,
-          virial_to_neighbor, stream);
-      break;
-    case 5:
-      launch_angular_pull_tile<
-          AccumulateVirial, FloatVirialSink, 6, 8, ExtendedAngular>(
-          protocol, atom_count, model_view, view,
-          virial_to_neighbor, stream);
-      break;
-    case 6:
-      launch_angular_pull_tile<
-          AccumulateVirial, FloatVirialSink, 7, 16, ExtendedAngular>(
-          protocol, atom_count, model_view, view,
-          virial_to_neighbor, stream);
-      break;
-    case 7:
-      launch_angular_pull_tile<
-          AccumulateVirial, FloatVirialSink, 8, 16, ExtendedAngular>(
-          protocol, atom_count, model_view, view,
-          virial_to_neighbor, stream);
-      break;
-    case 8:
-      launch_angular_pull_tile<
-          AccumulateVirial, FloatVirialSink, 9, 16, ExtendedAngular>(
-          protocol, atom_count, model_view, view,
-          virial_to_neighbor, stream);
-      break;
-  }
+  structure::dispatch_orders(protocol.n_max_angular, [&](auto count) {
+    constexpr int orders = decltype(count)::value;
+    launch_angular_pull_tile<AccumulateVirial, FloatVirialSink, orders,
+                             structure::angular_force_lanes(orders), ExtendedAngular>(
+        protocol, atom_count, model_view, view, virial_to_neighbor, stream);
+  });
 }
 
 template <bool AccumulateVirial, bool FloatVirialSink>
@@ -1696,7 +1647,7 @@ void dispatch_angular_pull_tile(
     const DeviceWorkspaceView& view,
     bool virial_to_neighbor,
     cudaStream_t stream = nullptr) {
-  if (protocol.body_channels.l_max_3body <= 4) {
+  if (!structure::extended(protocol)) {
     dispatch_angular_pull_tile_shape<
         AccumulateVirial, FloatVirialSink, false>(
         protocol, atom_count, model_view, view, virial_to_neighbor, stream);

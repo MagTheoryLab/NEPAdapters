@@ -1,5 +1,6 @@
 #include "angular_harmonics.cuh"
 #include "device_operations.hpp"
+#include "structure_dispatch.hpp"
 #include "radial_basis_device.cuh"
 #include "simulation_box_device.cuh"
 
@@ -906,8 +907,6 @@ constexpr int kSubwarpBlockSize = kSubwarpWarpsPerBlock * 32;
 constexpr int kSubwarpAtomsPerBlock =
     kSubwarpWarpsPerBlock * kSubwarpAtomsPerWarp;
 constexpr int kSubwarpOrderTile = 5;
-constexpr int kSubwarpMaxRadialN = 9;
-constexpr int kSubwarpMaxRadialBasis = 13;
 
 __device__ __forceinline__ void eval_harmonics_lane4(
     int edge_lane,
@@ -993,9 +992,9 @@ __global__ void build_descriptor_core_subwarp(
     const float* __restrict__ descriptor_coefficients,
     float* __restrict__ sum_fxyz,
     float* __restrict__ descriptors) {
-  constexpr int kNRadCap = StaticNRad > 0 ? StaticNRad : kSubwarpMaxRadialN;
+  constexpr int kNRadCap = StaticNRad > 0 ? StaticNRad : structure::radial_orders;
   constexpr int kBasisRadCap =
-      StaticBasisRad > 0 ? StaticBasisRad : kSubwarpMaxRadialBasis;
+      StaticBasisRad > 0 ? StaticBasisRad : structure::radial_basis;
   constexpr int kOrderTile = StaticNAng > 0 ? StaticNAng : kSubwarpOrderTile;
 
   __shared__ float s_atom[kSubwarpAtomsPerBlock][kOrderTile][24];
@@ -1478,11 +1477,9 @@ void build_descriptor_core_from_positions_on_device(
   require(workspace_view.descriptors != nullptr,
           "workspace missing descriptor cache");
 
-  if (topology == DescriptorCoreTopology::single_box &&
-      atom_count >= 16 && atom_count <= 16384 &&
-      protocol.n_max_radial < kSubwarpMaxRadialN &&
-      protocol.basis_size_radial < kSubwarpMaxRadialBasis &&
-      (!has_angular || protocol.body_channels.l_max_3body <= 4)) {
+  const auto path = structure::descriptor_path(
+      protocol, atom_count, topology == DescriptorCoreTopology::batched_multi_box);
+  if (path != structure::RadialPath::scalar) {
     const int subwarp_blocks =
         (atom_count + kSubwarpAtomsPerBlock - 1) / kSubwarpAtomsPerBlock;
     if (subwarp_blocks > 0) {
@@ -1533,8 +1530,7 @@ void build_descriptor_core_from_positions_on_device(
             workspace_view.descriptors);
       };
       if (has_angular) {
-        if (protocol.n_max_radial == 4 && protocol.basis_size_radial == 8 &&
-            protocol.n_max_angular == 4 && protocol.basis_size_angular == 8) {
+        if (path == structure::RadialPath::fixed_4_8) {
           launch_subwarp(
               std::true_type{},
               std::integral_constant<int, 5>{},
@@ -1618,7 +1614,7 @@ void build_descriptor_core_from_positions_on_device(
     constexpr auto single = std::integral_constant<int, 1>{};
     const auto launch_for_topology = [&](auto batched_tag) {
       // Keep the radial pass independent of the large L >= 5 accumulator arrays.
-      if (!has_angular || protocol.body_channels.l_max_3body > 4) {
+      if (!has_angular || structure::extended(protocol)) {
         launch(batched_tag, std::false_type{}, std::integral_constant<int, 4>{}, single);
         if (!has_angular) {
           return;

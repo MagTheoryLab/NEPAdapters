@@ -522,6 +522,37 @@ std::vector<Case> make_cases() {
   return cases;
 }
 
+bool check_descriptor_shapes() {
+  // Exercise partial warps, every angular order, and both radial array bounds.
+  for (int n = 0; n <= 8; ++n) {
+    const int nr = n == 2 ? 9 : n;
+    const int basis = n == 3 ? 13 : n + 4;
+    const int dim = nr + 1 + 5 * (n + 1);
+    const int ann = (dim + 2) * 8 * 2 + 1;
+    const int coeff = 4 * ((nr + 1) * (basis + 1) + (n + 1) * (n + 5));
+    auto values = generated_model_values(ann, coeff, dim);
+    for (int i = 0; i < ann + coeff; ++i) values[i] *= i < ann ? 20 : 5;
+    Case shape{
+        "orders_" + std::to_string(n),
+        "nep4 2 C Si\ncutoff 4 3.5 32 32\nn_max " +
+            std::to_string(nr) + " " + std::to_string(n) +
+            "\nbasis_size " + std::to_string(basis) + " " +
+            std::to_string(n + 4) + "\nl_max 4 2 0\nANN 8 0\n" + values_text(values),
+        {}, 2.0e-5, 2};
+    for (int i = 0; i < 17; ++i) {
+      shape.positions.insert(shape.positions.end(),
+          {1.8 * (i % 3), 1.9 * ((i / 3) % 3), 2.0 * (i / 9) + 0.03 * i});
+    }
+    const auto model = write_model(shape);
+    auto predict = [&](const char* engine) {
+      return evaluate_batch(engine, model, {17}, {0}, shape.positions,
+                            triclinic_box(), {1, 1, 1}, shape.type_cycle);
+    };
+    if (!compare_prediction(shape, predict("cpu"), predict("cuda"))) return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -530,6 +561,7 @@ int main() {
     return EXIT_FAILURE;
   }
 
+  if (!check_descriptor_shapes()) return EXIT_FAILURE;
   for (const Case& test_case : make_cases()) {
     const std::string model_path = write_model(test_case);
     const Prediction cpu = evaluate_single(
