@@ -1,4 +1,5 @@
 #include "device_operations.hpp"
+#include "host_staging.hpp"
 #include "device_model.hpp"
 #include "device_workspace.hpp"
 
@@ -440,7 +441,7 @@ int main() {
   int lmp_neigh2[] = {3, 1};
   int* lmp_firstneigh[] = {lmp_neigh0, nullptr, lmp_neigh2, nullptr};
   int lmp_types[] = {1, 2, 1, 2};
-  int lmp_type_map[] = {-1, 0, 1};
+  int lmp_type_map[] = {-1, 0, 0};
   double lmp_x0[] = {0.0, 10.0, 20.0};
   double lmp_x1[] = {1.0, 11.0, 21.0};
   double lmp_x2[] = {2.0, 12.0, 22.0};
@@ -455,10 +456,8 @@ int main() {
   lmp_input.types = lmp_types;
   lmp_input.type_map = lmp_type_map;
   lmp_input.positions = lmp_positions;
-  nep_adapters::cuda_backend::stage_lammps_external_neighbors_on_device(
-      lmp_input,
-      host.protocol,
-      external_workspace);
+  external_workspace.upload_lammps(
+      nep_adapters::cuda_backend::stage_lammps_external_neighbors(lmp_input, host.protocol));
   external_workspace_smoke_kernel<<<1, 32>>>(
       device.view(),
       external_workspace.view(),

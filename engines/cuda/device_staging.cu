@@ -121,33 +121,6 @@ bool invert_row_major3(const double* matrix, double* inverse) {
   return true;
 }
 
-template <typename T>
-T* upload_temp(const std::vector<T>& host, const char* name) {
-  if (host.empty()) {
-    return nullptr;
-  }
-  T* device = nullptr;
-  const std::size_t bytes = host.size() * sizeof(T);
-  check_cuda(cudaMalloc(reinterpret_cast<void**>(&device), bytes), name);
-  try {
-    check_cuda(
-        cudaMemcpy(device, host.data(), bytes, cudaMemcpyHostToDevice),
-        name);
-  } catch (...) {
-    cudaFree(device);
-    throw;
-  }
-  return device;
-}
-
-template <typename T>
-void free_temp(T*& device) noexcept {
-  if (device != nullptr) {
-    cudaFree(device);
-    device = nullptr;
-  }
-}
-
 // The optional mask is used for spin staging only; caller buffers stay intact.
 __global__ void stage_positions_aos_to_soa(
     int atom_count,
@@ -183,40 +156,6 @@ __global__ void stage_atom_to_structure(
   const int atom_offset = atom_offsets[structure];
   for (int local = threadIdx.x; local < atom_count; local += blockDim.x) {
     atom_to_structure[atom_offset + local] = structure;
-  }
-}
-
-__global__ void stage_lammps_types(
-    int atom_count,
-    const int* lammps_types,
-    const int* type_map,
-    int* mapped_types) {
-  const int atom = blockIdx.x * blockDim.x + threadIdx.x;
-  if (atom >= atom_count) {
-    return;
-  }
-  mapped_types[atom] = type_map[lammps_types[atom]];
-}
-
-__global__ void stage_lammps_neighbors_slot_major(
-    int active_count,
-    int atom_capacity,
-    int neighbor_capacity,
-    const int* active_atom_indices,
-    const int* row_counts,
-    const int* row_major_neighbors,
-    int* counts,
-    int* slot_major_neighbors) {
-  const int active = blockIdx.x * blockDim.x + threadIdx.x;
-  if (active >= active_count) {
-    return;
-  }
-  const int atom = active_atom_indices[active];
-  const int count = row_counts[atom];
-  counts[atom] = count;
-  for (int slot = 0; slot < count; ++slot) {
-    slot_major_neighbors[atom + atom_capacity * slot] =
-        row_major_neighbors[atom * neighbor_capacity + slot];
   }
 }
 
@@ -325,7 +264,6 @@ __global__ void stage_lammps_device_neighbors_dual_slot_major(
     int angular_capacity,
     int input_neighbor_capacity,
     int stage_angular,
-    int check_overflow,
     const int* active_atom_indices,
     const int* row_counts,
     const int* neighbors,
@@ -355,22 +293,20 @@ __global__ void stage_lammps_device_neighbors_dual_slot_major(
   const int atom = has_active ? active_atom_indices[active] : 0;
   bool valid_row = has_active && atom >= 0 && atom < local_atom_count;
   if (has_active && !valid_row) {
-    if (check_overflow && lane == 0) {
+    if (lane == 0) {
       atomicOr(overflow, kLammpsOverflowActiveAtom);
     }
   }
   if (valid_row && (atom >= neighbor_rows || atom >= numneigh_length)) {
     if (lane == 0) {
-      if (check_overflow) {
-        atomicOr(overflow, kLammpsOverflowInputRowCount);
-      }
+      atomicOr(overflow, kLammpsOverflowInputRowCount);
       radial_counts[atom] = 0;
       if (stage_angular) angular_counts[atom] = 0;
     }
     valid_row = false;
   }
   const int count = valid_row ? row_counts[atom] : 0;
-  if (check_overflow && lane == 0 &&
+  if (lane == 0 &&
       (count < 0 || count > input_neighbor_capacity)) {
     atomicOr(overflow, kLammpsOverflowInputRowCount);
   }
@@ -405,7 +341,7 @@ __global__ void stage_lammps_device_neighbors_dual_slot_major(
       neighbor = neighbors[neighbor_index] & kLammpsNeighborMask;
       valid_neighbor = neighbor != atom && neighbor >= 0 && neighbor < valid_atom_count;
     }
-    if (check_overflow && slot < safe_count && neighbor != atom && !valid_neighbor) {
+    if (slot < safe_count && neighbor != atom && !valid_neighbor) {
       atomicOr(overflow, kLammpsOverflowNeighborIndex);
     }
     if (valid_neighbor) {
@@ -422,7 +358,7 @@ __global__ void stage_lammps_device_neighbors_dual_slot_major(
           radial_count + __popc(radial_mask & ((1u << lane) - 1u));
       if (offset < radial_capacity) {
         radial_tile[warp * radial_capacity + offset] = neighbor;
-      } else if (check_overflow) {
+      } else {
         atomicOr(overflow, kLammpsOverflowRadialCapacity);
       }
     }
@@ -436,7 +372,7 @@ __global__ void stage_lammps_device_neighbors_dual_slot_major(
             angular_count + __popc(angular_mask & ((1u << lane) - 1u));
         if (offset < angular_capacity) {
           angular_tile[warp * angular_capacity + offset] = neighbor;
-        } else if (check_overflow) {
+        } else {
           atomicOr(overflow, kLammpsOverflowAngularCapacity);
         }
       }
@@ -454,10 +390,8 @@ __global__ void stage_lammps_device_neighbors_dual_slot_major(
         angular_counts[atom] = angular_tile_counts[warp];
       }
     }
-    if (check_overflow) {
-      atomicMax(overflow + 1, radial_count);
-      atomicMax(overflow + 2, angular_count);
-    }
+    atomicMax(overflow + 1, radial_count);
+    atomicMax(overflow + 2, angular_count);
   }
   __syncthreads();
 
@@ -849,51 +783,6 @@ void validate_batch_for_device_staging(
   }
 }
 
-int lammps_atom_capacity(const NepaLammpsNeighborInput& input) {
-  int atom_capacity = input.nlocal;
-  for (int active = 0; active < input.inum; ++active) {
-    const int atom = input.ilist[active];
-    require(atom >= 0, "negative active atom index");
-    atom_capacity = std::max(atom_capacity, atom + 1);
-    const int neighbor_count = input.numneigh[atom];
-    require(neighbor_count >= 0, "negative neighbor count");
-    if (neighbor_count > 0) {
-      require(input.firstneigh[atom] != nullptr, "missing LAMMPS neighbor row");
-    }
-    for (int slot = 0; slot < neighbor_count; ++slot) {
-      const int neighbor = input.firstneigh[atom][slot] & kLammpsNeighborMask;
-      require(neighbor >= 0, "negative neighbor atom index");
-      atom_capacity = std::max(atom_capacity, neighbor + 1);
-    }
-  }
-  return atom_capacity;
-}
-
-std::vector<int> flatten_lammps_neighbors(
-    const NepaLammpsNeighborInput& input,
-    int atom_capacity,
-    int neighbor_capacity) {
-  std::vector<int> row_major(
-      static_cast<std::size_t>(atom_capacity) *
-          static_cast<std::size_t>(neighbor_capacity),
-      0);
-  for (int active = 0; active < input.inum; ++active) {
-    const int atom = input.ilist[active];
-    const int neighbor_count = input.numneigh[atom];
-    require(
-        neighbor_count <= neighbor_capacity,
-        "neighbor count exceeds CUDA workspace capacity");
-    for (int slot = 0; slot < neighbor_count; ++slot) {
-      const int neighbor = input.firstneigh[atom][slot] & kLammpsNeighborMask;
-      require(neighbor >= 0 && neighbor < atom_capacity, "neighbor atom out of range");
-      row_major[static_cast<std::size_t>(atom) *
-                    static_cast<std::size_t>(neighbor_capacity) +
-                static_cast<std::size_t>(slot)] = neighbor;
-    }
-  }
-  return row_major;
-}
-
 }  // namespace
 
 void stage_batch_on_device(
@@ -1014,198 +903,6 @@ void stage_batch_on_device(
       view.atom_to_structure);
   check_cuda(cudaGetLastError(), "stage atom_to_structure");
   check_cuda(cudaDeviceSynchronize(), "synchronize batch staging");
-}
-
-void stage_lammps_external_neighbors_on_device(
-    const NepaLammpsNeighborInput& input,
-    const ModelProtocol& protocol,
-    DeviceWorkspace& workspace) {
-  require(input.nlocal >= 0, "negative nlocal");
-  require(input.inum >= 0, "negative inum");
-  require(input.ilist != nullptr, "missing ilist");
-  require(input.numneigh != nullptr, "missing numneigh");
-  require(input.firstneigh != nullptr, "missing firstneigh");
-  require(input.types != nullptr, "missing types");
-  require(input.type_map != nullptr, "missing type_map");
-  require(input.positions != nullptr, "missing positions");
-  if (protocol.spin_mode != 0) {
-    require(input.spins != nullptr, "spin model requires LAMMPS spins");
-  }
-
-  const DeviceWorkspaceView view = workspace.view();
-  const int atom_capacity = lammps_atom_capacity(input);
-  require(static_cast<std::size_t>(atom_capacity) <= view.atom_capacity,
-          "LAMMPS input exceeds workspace atom capacity");
-  require(static_cast<std::size_t>(input.inum) <= view.active_atom_capacity,
-          "LAMMPS input exceeds workspace active atom capacity");
-
-  int max_lammps_type = 0;
-  std::vector<int> lammps_types(static_cast<std::size_t>(atom_capacity), 0);
-  std::vector<double> positions_aos3(static_cast<std::size_t>(atom_capacity) * 3, 0.0);
-  std::vector<double> spins_aos3(static_cast<std::size_t>(atom_capacity) * 3, 0.0);
-  for (int atom = 0; atom < atom_capacity; ++atom) {
-    require(input.positions[atom] != nullptr, "missing LAMMPS position row");
-    const int lammps_type = input.types[atom];
-    require(lammps_type >= 0, "negative LAMMPS atom type");
-    max_lammps_type = std::max(max_lammps_type, lammps_type);
-    lammps_types[static_cast<std::size_t>(atom)] = lammps_type;
-    positions_aos3[3 * static_cast<std::size_t>(atom)] = input.positions[atom][0];
-    positions_aos3[3 * static_cast<std::size_t>(atom) + 1] = input.positions[atom][1];
-    positions_aos3[3 * static_cast<std::size_t>(atom) + 2] = input.positions[atom][2];
-    if (protocol.spin_mode != 0) {
-      require(input.spins[atom] != nullptr, "missing LAMMPS spin row");
-      const double spin_scale = input.spins[atom][3];
-      spins_aos3[3 * static_cast<std::size_t>(atom)] =
-          input.spins[atom][0] * spin_scale;
-      spins_aos3[3 * static_cast<std::size_t>(atom) + 1] =
-          input.spins[atom][1] * spin_scale;
-      spins_aos3[3 * static_cast<std::size_t>(atom) + 2] =
-          input.spins[atom][2] * spin_scale;
-    }
-  }
-
-  std::vector<int> type_map(
-      input.type_map,
-      input.type_map + static_cast<std::size_t>(max_lammps_type + 1));
-  for (int lammps_type : lammps_types) {
-    require(type_map[static_cast<std::size_t>(lammps_type)] >= 0,
-            "unmapped LAMMPS atom type");
-  }
-
-  if (protocol.spin_type_semantics) {
-    for (int atom = 0; atom < atom_capacity; ++atom) {
-      const int type = type_map[lammps_types[atom]];
-      if (protocol.spin_dof_type_active.at(type)) continue;
-      for (int d = 0; d < 3; ++d)
-        spins_aos3[3 * atom + d] = 0.0;
-    }
-  }
-
-  std::vector<int> active_atom_indices(input.ilist, input.ilist + input.inum);
-  std::vector<int> row_counts(static_cast<std::size_t>(atom_capacity), 0);
-  for (int active = 0; active < input.inum; ++active) {
-    const int atom = input.ilist[active];
-    require(atom >= 0 && atom < atom_capacity, "active atom out of range");
-    row_counts[static_cast<std::size_t>(atom)] = input.numneigh[atom];
-  }
-
-  const std::vector<int> radial_neighbors = flatten_lammps_neighbors(
-      input,
-      atom_capacity,
-      protocol.neighbor_capacity_radial);
-  const std::vector<int> angular_neighbors = flatten_lammps_neighbors(
-      input,
-      atom_capacity,
-      protocol.neighbor_capacity_angular);
-
-  check_cuda(
-      cudaMemcpy(
-          view.active_atom_indices,
-          active_atom_indices.data(),
-          active_atom_indices.size() * sizeof(int),
-          cudaMemcpyHostToDevice),
-      "copy active atom indices");
-  check_cuda(
-      cudaMemset(view.nn_radial, 0, view.atom_capacity * sizeof(int)),
-      "zero radial neighbor counts");
-  check_cuda(
-      cudaMemset(view.nn_angular, 0, view.atom_capacity * sizeof(int)),
-      "zero angular neighbor counts");
-  check_cuda(
-      cudaMemset(
-          view.nl_radial_slot_major,
-          0,
-          view.atom_capacity *
-              static_cast<std::size_t>(protocol.neighbor_capacity_radial) *
-              sizeof(int)),
-      "zero radial neighbor list");
-  check_cuda(
-      cudaMemset(
-          view.nl_angular_slot_major,
-          0,
-          view.atom_capacity *
-              static_cast<std::size_t>(protocol.neighbor_capacity_angular) *
-              sizeof(int)),
-      "zero angular neighbor list");
-
-  int* lammps_types_device = upload_temp(lammps_types, "upload lammps types");
-  int* type_map_device = upload_temp(type_map, "upload type map");
-  double* positions_aos3_device = upload_temp(positions_aos3, "upload lammps positions");
-  double* spins_aos3_device = protocol.spin_mode != 0
-      ? upload_temp(spins_aos3, "upload lammps spins")
-      : nullptr;
-  int* active_device = upload_temp(active_atom_indices, "upload active atoms");
-  int* counts_device = upload_temp(row_counts, "upload neighbor counts");
-  int* radial_device = upload_temp(radial_neighbors, "upload radial neighbors");
-  int* angular_device = upload_temp(angular_neighbors, "upload angular neighbors");
-
-  try {
-    const int atom_blocks = (atom_capacity + kBlockSize - 1) / kBlockSize;
-    stage_lammps_types<<<atom_blocks, kBlockSize>>>(
-        atom_capacity,
-        lammps_types_device,
-        type_map_device,
-        view.types);
-    check_cuda(cudaGetLastError(), "stage LAMMPS types");
-
-    stage_positions_aos_to_soa<<<atom_blocks, kBlockSize>>>(
-        atom_capacity,
-        static_cast<int>(view.atom_capacity),
-        positions_aos3_device,
-        view.positions_soa3);
-    check_cuda(cudaGetLastError(), "stage LAMMPS positions");
-    if (protocol.spin_mode != 0) {
-      stage_positions_aos_to_soa<<<atom_blocks, kBlockSize>>>(
-          atom_capacity,
-          static_cast<int>(view.atom_capacity),
-          spins_aos3_device,
-          view.spins_soa3);
-      check_cuda(cudaGetLastError(), "stage LAMMPS spins");
-    }
-
-    const int active_blocks = (input.inum + kBlockSize - 1) / kBlockSize;
-    stage_lammps_neighbors_slot_major<<<active_blocks, kBlockSize>>>(
-        input.inum,
-        atom_capacity,
-        protocol.neighbor_capacity_radial,
-        active_device,
-        counts_device,
-        radial_device,
-        view.nn_radial,
-        view.nl_radial_slot_major);
-    check_cuda(cudaGetLastError(), "stage radial LAMMPS neighbors");
-
-    stage_lammps_neighbors_slot_major<<<active_blocks, kBlockSize>>>(
-        input.inum,
-        atom_capacity,
-        protocol.neighbor_capacity_angular,
-        active_device,
-        counts_device,
-        angular_device,
-        view.nn_angular,
-        view.nl_angular_slot_major);
-    check_cuda(cudaGetLastError(), "stage angular LAMMPS neighbors");
-    check_cuda(cudaDeviceSynchronize(), "synchronize LAMMPS staging");
-  } catch (...) {
-    free_temp(lammps_types_device);
-    free_temp(type_map_device);
-    free_temp(positions_aos3_device);
-    free_temp(spins_aos3_device);
-    free_temp(active_device);
-    free_temp(counts_device);
-    free_temp(radial_device);
-    free_temp(angular_device);
-    throw;
-  }
-
-  free_temp(lammps_types_device);
-  free_temp(type_map_device);
-  free_temp(positions_aos3_device);
-  free_temp(spins_aos3_device);
-  free_temp(active_device);
-  free_temp(counts_device);
-  free_temp(radial_device);
-  free_temp(angular_device);
 }
 
 LammpsDeviceNeighborCache::~LammpsDeviceNeighborCache() {
@@ -1344,6 +1041,11 @@ namespace {
 void throw_lammps_overflow_error(
     const ModelProtocol& protocol,
     const int host_overflow[3]) {
+  constexpr int capacity_flags =
+      kLammpsOverflowRadialCapacity | kLammpsOverflowAngularCapacity;
+  if ((host_overflow[0] & ~capacity_flags) == 0) {
+    throw NeighborCapacityExceeded(host_overflow[1], host_overflow[2]);
+  }
   std::string message = "invalid device LAMMPS neighbor input:";
   if ((host_overflow[0] & kLammpsOverflowTypeRange) != 0) {
     message += " type out of range";
@@ -1404,7 +1106,6 @@ void stage_lammps_device_neighbors_on_device(
     const NepaLammpsDeviceNeighborInput& input,
     const ModelProtocol& protocol,
     DeviceWorkspace& workspace,
-    bool check_overflow,
     const int* spin_type_active,
     cudaStream_t stream,
     LammpsDeviceNeighborCache* cache,
@@ -1642,7 +1343,6 @@ void stage_lammps_device_neighbors_on_device(
     return;
   }
 
-  const bool do_overflow_check = true;
   check_cuda(
       cudaMemsetAsync(view.neighbor_overflow, 0, 3 * sizeof(int), stream),
       "zero device LAMMPS staging overflow");
@@ -1832,7 +1532,6 @@ void stage_lammps_device_neighbors_on_device(
       protocol.neighbor_capacity_angular,
       input.max_neighbors,
       stage_angular ? 1 : 0,
-      check_overflow ? 1 : 0,
       input.ilist,
       input.numneigh,
       input.neighbors,
@@ -1850,9 +1549,6 @@ void stage_lammps_device_neighbors_on_device(
       view.neighbor_overflow);
   check_cuda(cudaGetLastError(), "stage device LAMMPS neighbors");
 
-  if (!do_overflow_check) {
-    return;
-  }
   check_lammps_overflow_from_device(protocol, view, stream);
 }
 

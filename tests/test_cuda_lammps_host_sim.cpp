@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <string>
 
 namespace {
@@ -36,7 +37,7 @@ std::string write_radial_model() {
   return model_path;
 }
 
-bool run_ghost_output_case(NepaModel* model) {
+bool run_ghost_output_case(NepaModel* model, const double* pair_force) {
   int ilist[] = {0};
   int numneigh[] = {1, 0};
   int neigh0[] = {1};
@@ -83,7 +84,10 @@ bool run_ghost_output_case(NepaModel* model) {
   }
 
   for (int component = 0; component < 3; ++component) {
-    if (!std::isfinite(f0[component]) || f1[component] != 123.0) {
+    // Identical atoms contribute equally. Fold the other rank's ghost back.
+    if (!std::isfinite(f0[component]) || !std::isfinite(f1[component]) ||
+        std::abs(f0[component] + f1[component]) > 1.0e-8 ||
+        std::abs(f0[component] - f1[component] - pair_force[component]) > 1.0e-8) {
       std::cerr << "ghost force ownership mismatch component=" << component
                 << " local=" << f0[component]
                 << " ghost=" << f1[component] << "\n";
@@ -221,7 +225,9 @@ int main() {
     for (int component = 0; component < 3; ++component) {
       const double diff =
           std::abs(forces[atom][component] - batch_forces[3 * atom + component]);
-      if (diff > 1.0e-10) {
+      // Full lists round each directed FP32 contribution before summation.
+      if (diff > 2 * std::numeric_limits<float>::epsilon() *
+                     std::abs(batch_forces[3 * atom + component])) {
         std::cerr << "force mismatch atom=" << atom
                   << " component=" << component
                   << " lammps=" << forces[atom][component]
@@ -242,7 +248,7 @@ int main() {
     return EXIT_FAILURE;
   }
 
-  if (!run_ghost_output_case(model)) {
+  if (!run_ghost_output_case(model, batch_forces)) {
     nepa_free_model(model);
     return EXIT_FAILURE;
   }

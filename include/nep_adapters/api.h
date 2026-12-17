@@ -165,6 +165,8 @@ typedef struct NepaLammpsNeighborResult {
   /* 6 components in LAMMPS order: xx, yy, zz, xy, xz, yz. */
   double* total_virial6;
   double* potential_per_atom;
+  /* Force and magnetic force row arrays cover owned atoms and all referenced
+     ghosts. Reverse-communicate ghost contributions to their owners. */
   double** forces;
   double** mforces;
   /* Per-atom 9 components in NEP compute_for_lammps() order:
@@ -187,8 +189,7 @@ typedef struct NepaLammpsDeviceNeighborInput {
   /* Strided device neighbor view. LAMMPS/Kokkos legacy and no-legacy layout
      conversion stays in the pair wrapper. */
   const int* neighbors;
-  /* Optional length-nall owner ids used only to de-duplicate periodic ghost
-     images while preserving the actual neighbor index for geometry. */
+  /* Reserved. CUDA requires null and uses LAMMPS ghost coordinates directly. */
   const int* neighbor_owner;
   int neighbor_atom_stride;
   int neighbor_slot_stride;

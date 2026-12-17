@@ -362,26 +362,6 @@ class LammpsHostPairProfiler {
   std::chrono::steady_clock::time_point mark_{};
 };
 
-int lammps_atom_capacity(const NepaLammpsNeighborInput& input) {
-  int atom_capacity = input.nlocal;
-  for (int active = 0; active < input.inum; ++active) {
-    const int atom = input.ilist[active];
-    if (atom >= 0) {
-      atom_capacity = std::max(atom_capacity, atom + 1);
-    }
-    if (atom < 0 || input.numneigh == nullptr || input.firstneigh == nullptr ||
-        input.firstneigh[atom] == nullptr) {
-      continue;
-    }
-    for (int slot = 0; slot < input.numneigh[atom]; ++slot) {
-      constexpr int kLammpsNeighborMask = 0x3fffffff;
-      const int neighbor = input.firstneigh[atom][slot] & kLammpsNeighborMask;
-      atom_capacity = std::max(atom_capacity, neighbor + 1);
-    }
-  }
-  return atom_capacity;
-}
-
 nep_adapters::cuda_backend::SimulationBox make_nonperiodic_lammps_box() {
   nep_adapters::cuda_backend::SimulationBox box{};
   box.frac_to_cart[0] = 1.0;
@@ -1371,22 +1351,21 @@ class CudaModel : public nep_adapters::Model {
       float clear_wall_ms = 0.0f;
       float pipeline_wall_ms = 0.0f;
       float output_wall_ms = 0.0f;
-      const int atom_capacity = lammps_atom_capacity(input);
-      if (atom_capacity <= 0) {
-        return NEPA_STATUS_INVALID_ARGUMENT;
-      }
+      const auto staged =
+          nep_adapters::cuda_backend::stage_lammps_external_neighbors(input, protocol_);
+      const int atom_capacity = staged.atom_capacity;
+      auto external_protocol = protocol_;
+      external_protocol.neighbor_capacity_radial = std::max(
+          1, static_cast<int>(staged.nl_radial_slot_major.size() / atom_capacity));
+      external_protocol.neighbor_capacity_angular = std::max(
+          1, static_cast<int>(staged.nl_angular_slot_major.size() / atom_capacity));
       nep_adapters::cuda_backend::DeviceWorkspace workspace(
           nep_adapters::cuda_backend::make_external_neighbor_workspace_plan(
-              protocol_,
-              static_cast<std::size_t>(atom_capacity),
-              static_cast<std::size_t>(input.inum),
-              false,
+              external_protocol, atom_capacity, input.inum,
+              result.virials_per_atom9 != nullptr,
               result.spin_transfer_per_atom_row_major9 != nullptr));
       profiler.split(workspace_wall_ms);
-      nep_adapters::cuda_backend::stage_lammps_external_neighbors_on_device(
-          input,
-          protocol_,
-          workspace);
+      workspace.upload_lammps(staged);
       profiler.split(neighbor_stage_wall_ms);
 
       const nep_adapters::cuda_backend::SimulationBox box =
@@ -1412,8 +1391,7 @@ class CudaModel : public nep_adapters::Model {
       }
       profiler.split(clear_wall_ms);
       auto force_request = make_force_evaluation_request(
-          nep_adapters::cuda_backend::
-              ForceNeighborTopology::single_box_symmetric,
+          nep_adapters::cuda_backend::ForceNeighborTopology::external_full,
           true,
           result.total_virial6 != nullptr,
           result.virials_per_atom9 != nullptr,
@@ -1422,9 +1400,9 @@ class CudaModel : public nep_adapters::Model {
       force_request.indexed_center_count = input.inum;
       nep_adapters::cuda_backend::ForcePipelineTimings pipeline_timings;
       nep_adapters::cuda_backend::run_force_pipeline(
-          protocol_,
+          external_protocol,
           force_request,
-          atom_capacity,
+          input.nlocal,
           box,
           device_,
           workspace,
@@ -1441,6 +1419,9 @@ class CudaModel : public nep_adapters::Model {
               : std::vector<double>{};
       const std::vector<double> virial_soa =
           copy_device_doubles(view.virial_soa9, view.atom_capacity * 9);
+      const auto atom_virial = result.virials_per_atom9
+          ? copy_device_floats(view.per_atom_virial_float_soa9, view.atom_capacity * 9)
+          : std::vector<float>{};
       const std::vector<float> spin_transfer_soa =
           result.spin_transfer_per_atom_row_major9 != nullptr
               ? copy_device_floats(
@@ -1454,32 +1435,20 @@ class CudaModel : public nep_adapters::Model {
         if (result.potential_per_atom != nullptr) {
           result.potential_per_atom[atom] = potential[static_cast<std::size_t>(atom)];
         }
-        if (result.forces[atom] != nullptr) {
-          result.forces[atom][0] = force_soa[static_cast<std::size_t>(atom)];
-          result.forces[atom][1] =
-              force_soa[view.atom_capacity + static_cast<std::size_t>(atom)];
-          result.forces[atom][2] =
-              force_soa[2 * view.atom_capacity + static_cast<std::size_t>(atom)];
-        }
-        if (result.mforces != nullptr && result.mforces[atom] != nullptr &&
-            protocol_.spin_mode != 0) {
-          result.mforces[atom][0] = mforce_soa[static_cast<std::size_t>(atom)];
-          result.mforces[atom][1] =
-              mforce_soa[view.atom_capacity + static_cast<std::size_t>(atom)];
-          result.mforces[atom][2] =
-              mforce_soa[2 * view.atom_capacity + static_cast<std::size_t>(atom)];
-        }
       }
       for (int atom = 0; atom < atom_capacity; ++atom) {
-        if (result.virials_per_atom9 != nullptr &&
-            result.virials_per_atom9[atom] != nullptr) {
-          for (int component = 0; component < 9; ++component) {
-            const double value =
-                virial_soa[static_cast<std::size_t>(component) *
-                               view.atom_capacity +
-                           static_cast<std::size_t>(atom)];
-            result.virials_per_atom9[atom][component] = value;
+        for (int d = 0; d < 3; ++d) {
+          const auto offset = d * view.atom_capacity + atom;
+          if (result.forces[atom]) result.forces[atom][d] = force_soa[offset];
+          if (!mforce_soa.empty() && result.mforces[atom]) {
+            const bool active = !protocol_.spin_type_semantics ||
+                protocol_.spin_dof_type_active[staged.types[atom]];
+            result.mforces[atom][d] = active ? mforce_soa[offset] : 0.0;
           }
+        }
+        if (result.virials_per_atom9 && result.virials_per_atom9[atom]) {
+          for (int d = 0; d < 9; ++d)
+            result.virials_per_atom9[atom][d] = atom_virial[d * view.atom_capacity + atom];
         }
         if (result.spin_transfer_per_atom_row_major9 != nullptr &&
             result.spin_transfer_per_atom_row_major9[atom] != nullptr) {
@@ -1492,11 +1461,7 @@ class CudaModel : public nep_adapters::Model {
           }
         }
       }
-      const int total_virial_atoms =
-          nep_adapters::cuda_backend::requests_per_atom_virial(force_request)
-              ? atom_capacity
-              : input.nlocal;
-      for (int atom = 0; atom < total_virial_atoms; ++atom) {
+      for (int atom = 0; atom < input.nlocal; ++atom) {
         for (int component = 0; component < 9; ++component) {
           total_raw9[component] +=
               virial_soa[static_cast<std::size_t>(component) *
@@ -1644,18 +1609,11 @@ class CudaModel : public nep_adapters::Model {
       }
       active_atom_capacity = std::min(active_atom_capacity, atom_capacity);
       nep_adapters::cuda_backend::ModelProtocol external_protocol = protocol_;
-      if (input.max_neighbors >= 0) {
-        external_protocol.neighbor_capacity_radial = std::max(
-            1,
-            std::min(
-                external_protocol.neighbor_capacity_radial,
-                input.max_neighbors));
-        external_protocol.neighbor_capacity_angular = std::max(
-            1,
-            std::min(
-                external_protocol.neighbor_capacity_angular,
-                input.max_neighbors));
-      }
+      const int row_limit = std::max(1, input.max_neighbors);
+      external_protocol.neighbor_capacity_radial = std::min(row_limit,
+          std::max(protocol_.neighbor_capacity_radial, lammps_device_radial_capacity_));
+      external_protocol.neighbor_capacity_angular = std::min(row_limit,
+          std::max(protocol_.neighbor_capacity_angular, lammps_device_angular_capacity_));
       const bool needs_per_atom_virial_sink =
           external_protocol.charge_mode == 0 &&
           result.virials_per_atom9 != nullptr;
@@ -1673,9 +1631,6 @@ class CudaModel : public nep_adapters::Model {
            !lammps_device_has_per_atom_virial_sink_) ||
           (needs_spin_transfer &&
            !lammps_device_has_spin_transfer_);
-      const bool neighbor_capacity_needs_runtime_check =
-          input.max_neighbors > external_protocol.neighbor_capacity_radial ||
-          input.max_neighbors > external_protocol.neighbor_capacity_angular;
       if (lammps_device_done_event_ == nullptr) {
         const cudaError_t event_status = cudaEventCreateWithFlags(
             &lammps_device_done_event_, cudaEventDisableTiming);
@@ -1721,16 +1676,6 @@ class CudaModel : public nep_adapters::Model {
       float spin_density_edge_ms = 0.0f;
       float spin_chiral_ms = 0.0f;
       float output_ms = 0.0f;
-      nep_adapters::cuda_backend::DeviceWorkspace& workspace =
-          lammps_device_workspace(
-              external_protocol,
-              atom_capacity,
-              active_atom_capacity,
-              needs_per_atom_virial_sink,
-              needs_spin_transfer);
-      if (rebuild_workspace) {
-        lammps_device_neighbor_cache_.reset();
-      }
       struct RecordDoneGuard {
         cudaEvent_t event = nullptr;
         cudaStream_t stream = nullptr;
@@ -1746,15 +1691,22 @@ class CudaModel : public nep_adapters::Model {
           }
         }
       } done_guard{lammps_device_done_event_, stream, &has_lammps_device_work_, true};
-      nep_adapters::cuda_backend::stage_lammps_device_neighbors_on_device(
-          input,
-          external_protocol,
-          workspace,
-          rebuild_workspace || neighbor_capacity_needs_runtime_check,
-          protocol_.spin_type_semantics ? device_.view().spin_dof_type_active : nullptr,
-          stream,
-          &lammps_device_neighbor_cache_,
-          neighbor_build_id);
+      for (;;) {
+        auto& workspace = lammps_device_workspace(
+            external_protocol, atom_capacity, active_atom_capacity,
+            needs_per_atom_virial_sink, needs_spin_transfer);
+        try {
+          nep_adapters::cuda_backend::stage_lammps_device_neighbors_on_device(
+              input, external_protocol, workspace,
+              protocol_.spin_type_semantics ? device_.view().spin_dof_type_active : nullptr,
+              stream, &lammps_device_neighbor_cache_, neighbor_build_id);
+          break;
+        } catch (const nep_adapters::cuda_backend::NeighborCapacityExceeded& needed) {
+          // The overflow readback has synchronized this stream. No forces were written.
+          grow_neighbor_capacities(external_protocol, needed, row_limit);
+        }
+      }
+      auto& workspace = *lammps_device_workspace_;
       profiler.split(stage_ms);
 
       const nep_adapters::cuda_backend::SimulationBox box =
@@ -1847,6 +1799,26 @@ class CudaModel : public nep_adapters::Model {
   }
 
  private:
+  static void grow_neighbor_capacities(
+      nep_adapters::cuda_backend::ModelProtocol& protocol,
+      const nep_adapters::cuda_backend::NeighborCapacityExceeded& needed,
+      int limit = std::numeric_limits<int>::max()) {
+    const auto grow = [limit](int current, int required) {
+      if (required <= current) return current;
+      if (required > limit) throw std::invalid_argument("neighbors exceed input row width");
+      return static_cast<int>(std::min<std::int64_t>(
+          limit, required + (required + 3LL) / 4));
+    };
+    const int radial = grow(protocol.neighbor_capacity_radial, needed.radial);
+    const int angular = grow(protocol.neighbor_capacity_angular, needed.angular);
+    if (radial == protocol.neighbor_capacity_radial &&
+        angular == protocol.neighbor_capacity_angular) {
+      throw needed;
+    }
+    protocol.neighbor_capacity_radial = radial;
+    protocol.neighbor_capacity_angular = angular;
+  }
+
   void stage_and_build_internal_neighbors(
       const NepaStructureBatch& batch,
       nep_adapters::cuda_backend::DeviceWorkspace& workspace,
@@ -1868,24 +1840,7 @@ class CudaModel : public nep_adapters::Model {
         return;
       } catch (const NeighborCapacityExceeded& needed) {
         ModelProtocol grown = protocol_;
-        // Keep headroom for later frames, without exceeding the integer layout.
-        const auto grow = [](int current, int required) {
-          if (required <= current) {
-            return current;
-          }
-          const std::int64_t padded =
-              static_cast<std::int64_t>(required) + (required + 3LL) / 4;
-          return static_cast<int>(std::min<std::int64_t>(
-              padded, std::numeric_limits<int>::max()));
-        };
-        grown.neighbor_capacity_radial =
-            grow(protocol_.neighbor_capacity_radial, needed.radial);
-        grown.neighbor_capacity_angular =
-            grow(protocol_.neighbor_capacity_angular, needed.angular);
-        if (grown.neighbor_capacity_radial == protocol_.neighbor_capacity_radial &&
-            grown.neighbor_capacity_angular == protocol_.neighbor_capacity_angular) {
-          throw;
-        }
+        grow_neighbor_capacities(grown, needed);
         const auto view = workspace.view();
         DeviceWorkspace replacement(make_internal_neighbor_workspace_plan(
             grown, view.atom_capacity, view.structure_capacity,
@@ -1949,6 +1904,7 @@ class CudaModel : public nep_adapters::Model {
             active_atom_capacity,
             needs_per_atom_virial_sink,
             needs_spin_transfer));
+    lammps_device_neighbor_cache_.reset();
     lammps_device_workspace_ = std::move(workspace);
     lammps_device_atom_capacity_ = atom_capacity;
     lammps_device_active_atom_capacity_ = active_atom_capacity;

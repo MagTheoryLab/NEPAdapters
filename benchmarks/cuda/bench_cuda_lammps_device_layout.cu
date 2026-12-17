@@ -999,8 +999,7 @@ void run_reused_workspace_once(
     const nep_adapters::cuda_backend::DeviceModel& model,
     const LayoutStorage& storage,
     nep_adapters::cuda_backend::DeviceWorkspace& workspace,
-    const Options& options,
-    bool check_overflow) {
+    const Options& options) {
   NepaLammpsDeviceNeighborInput input = make_device_input(storage);
 
   NepaLammpsDeviceNeighborResult result{};
@@ -1022,7 +1021,7 @@ void run_reused_workspace_once(
   result.spin_transfer_atom_stride = 9;
   result.spin_transfer_component_stride = 1;
   nep_adapters::cuda_backend::stage_lammps_device_neighbors_on_device(
-      input, protocol, workspace, check_overflow,
+      input, protocol, workspace,
       protocol.spin_type_semantics ? model.view().spin_dof_type_active : nullptr);
   clear_workspace_outputs(workspace);
   nep_adapters::cuda_backend::run_force_pipeline(
@@ -1037,8 +1036,7 @@ ReusedWorkspaceTiming run_reused_workspace_once_breakdown(
     const nep_adapters::cuda_backend::DeviceModel& model,
     const LayoutStorage& storage,
     nep_adapters::cuda_backend::DeviceWorkspace& workspace,
-    const Options& options,
-    bool check_overflow) {
+    const Options& options) {
   ReusedWorkspaceTiming timing{};
   NepaLammpsDeviceNeighborInput input = make_device_input(storage);
 
@@ -1062,7 +1060,7 @@ ReusedWorkspaceTiming run_reused_workspace_once_breakdown(
   result.spin_transfer_component_stride = 1;
   timing.stage_ms = time_synchronized_phase([&]() {
     nep_adapters::cuda_backend::stage_lammps_device_neighbors_on_device(
-        input, protocol, workspace, check_overflow,
+        input, protocol, workspace,
         protocol.spin_type_semantics ? model.view().spin_dof_type_active : nullptr);
   });
   timing.clear_ms = time_synchronized_phase([&]() { clear_workspace_outputs(workspace); });
@@ -1106,8 +1104,7 @@ ReusedWorkspaceTiming time_reused_workspace_layout(
         model,
         storage,
         workspace,
-        options,
-        i == 0);
+        options);
   }
   check_cuda(cudaDeviceSynchronize(), "sync reused warmup");
 
@@ -1119,8 +1116,7 @@ ReusedWorkspaceTiming time_reused_workspace_layout(
           model,
           storage,
           workspace,
-          options,
-          false);
+          options);
       timing.total_ms += iter.total_ms;
       timing.stage_ms += iter.stage_ms;
       timing.clear_ms += iter.clear_ms;
@@ -1149,8 +1145,7 @@ ReusedWorkspaceTiming time_reused_workspace_layout(
         model,
         storage,
         workspace,
-        options,
-        false);
+        options);
   }
   check_cuda(cudaDeviceSynchronize(), "sync reused timing");
   const auto end = std::chrono::steady_clock::now();

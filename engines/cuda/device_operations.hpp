@@ -232,11 +232,6 @@ void stage_batch_on_device(
     DeviceWorkspace& workspace,
     const int* spin_type_active = nullptr);
 
-void stage_lammps_external_neighbors_on_device(
-    const NepaLammpsNeighborInput& input,
-    const ModelProtocol& protocol,
-    DeviceWorkspace& workspace);
-
 struct LammpsDeviceNeighborCache {
   uint64_t build_id = 0;
   int nlocal = 0;
@@ -282,7 +277,6 @@ void stage_lammps_device_neighbors_on_device(
     const NepaLammpsDeviceNeighborInput& input,
     const ModelProtocol& protocol,
     DeviceWorkspace& workspace,
-    bool check_overflow = true,
     const int* spin_type_active = nullptr,
     cudaStream_t stream = nullptr,
     LammpsDeviceNeighborCache* cache = nullptr,
@@ -292,7 +286,7 @@ void stage_lammps_device_neighbors_on_device(
 // Callers must rebuild with a larger workspace before consuming the lists.
 struct NeighborCapacityExceeded : std::runtime_error {
   NeighborCapacityExceeded(int radial, int angular)
-      : std::runtime_error("internal neighbor list exceeded CUDA workspace capacity"),
+      : std::runtime_error("neighbor list exceeded CUDA workspace capacity"),
         radial(radial), angular(angular) {}
 
   int radial;

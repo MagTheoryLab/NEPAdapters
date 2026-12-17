@@ -1,4 +1,5 @@
 #include "device_workspace.hpp"
+#include "host_staging.hpp"
 
 #include <cuda_runtime.h>
 
@@ -228,6 +229,30 @@ DeviceWorkspaceView DeviceWorkspace::view() const {
 
 DeviceWorkspaceSummary DeviceWorkspace::summary() const {
   return summary_;
+}
+
+void DeviceWorkspace::upload_lammps(const HostExternalNeighborStaging& staging) {
+  if (view_.atom_capacity != static_cast<std::size_t>(staging.atom_capacity)) {
+    throw std::invalid_argument("LAMMPS staging and workspace strides differ");
+  }
+  reset_runtime_overrides();
+  const auto upload = [&](const auto& src, const char* name) {
+    if (src.empty()) return;
+    const auto* array = find_allocation(name);
+    if (!array || src.size() > array->element_count) {
+      throw std::invalid_argument("invalid LAMMPS staging size");
+    }
+    check_cuda(cudaMemcpy(array->device, src.data(), src.size() * sizeof(src[0]),
+                          cudaMemcpyHostToDevice), name);
+  };
+  upload(staging.types, "types");
+  upload(staging.positions_soa3, "positions_soa3");
+  upload(staging.spins_soa3, "spins_soa3");
+  upload(staging.active_atom_indices, "active_atom_indices");
+  upload(staging.nn_radial, "nn_radial");
+  upload(staging.nn_angular, "nn_angular");
+  upload(staging.nl_radial_slot_major, "nl_radial_slot_major");
+  upload(staging.nl_angular_slot_major, "nl_angular_slot_major");
 }
 
 void DeviceWorkspace::reset_runtime_overrides() {
