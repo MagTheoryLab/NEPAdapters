@@ -952,12 +952,7 @@ __device__ __forceinline__ void eval_harmonics_lane4(
   }
 }
 
-template <
-    bool HasAngular,
-    int StaticNRad,
-    int StaticBasisRad,
-    int StaticNAng,
-    int StaticBasisAng>
+template <bool HasAngular, bool Fixed>
 __global__ void build_descriptor_core_subwarp(
     int atom_count,
     int atom_stride,
@@ -992,10 +987,9 @@ __global__ void build_descriptor_core_subwarp(
     const float* __restrict__ descriptor_coefficients,
     float* __restrict__ sum_fxyz,
     float* __restrict__ descriptors) {
-  constexpr int kNRadCap = StaticNRad > 0 ? StaticNRad : structure::radial_orders;
-  constexpr int kBasisRadCap =
-      StaticBasisRad > 0 ? StaticBasisRad : structure::radial_basis;
-  constexpr int kOrderTile = StaticNAng > 0 ? StaticNAng : kSubwarpOrderTile;
+  constexpr int kNRadCap = Fixed ? 5 : structure::radial_orders;
+  constexpr int kBasisRadCap = Fixed ? 9 : structure::radial_basis;
+  constexpr int kOrderTile = Fixed ? kNRadCap : kSubwarpOrderTile;
 
   __shared__ float s_atom[kSubwarpAtomsPerBlock][kOrderTile][24];
 
@@ -1016,25 +1010,35 @@ __global__ void build_descriptor_core_subwarp(
     return;
   }
 
-  const int n_rad_count = StaticNRad > 0 ? StaticNRad : (n_max_radial_arg + 1);
+  const int n_rad_count = Fixed ? kNRadCap : (n_max_radial_arg + 1);
   const int radial_basis_size =
-      StaticBasisRad > 0 ? StaticBasisRad : (basis_size_radial_arg + 1);
+      Fixed ? kBasisRadCap : (basis_size_radial_arg + 1);
   const int radial_basis_count = n_rad_count * radial_basis_size;
   const double xi = positions_soa3[atom];
   const double yi = positions_soa3[atom_stride + atom];
   const double zi = positions_soa3[2 * atom_stride + atom];
   const int radial_count = nn_radial[atom];
 
-  float q_rad[kNRadCap];
+  float q_rad[kNRadCap] = {};
+  float rad_run[kBasisRadCap] = {};
+  const auto flush = [&](int type) {
+    const int type_pair = type1 * num_types + type;
 #pragma unroll
-  for (int n = 0; n < kNRadCap; ++n) {
-    q_rad[n] = 0.0f;
-  }
-  float rad_run[kBasisRadCap];
+    for (int n = 0; n < kNRadCap; ++n) {
+      if (n < n_rad_count) {
+        const int coefficient_base =
+            type_pair * radial_basis_count + n * radial_basis_size;
+        float value = 0.0f;
 #pragma unroll
-  for (int k = 0; k < kBasisRadCap; ++k) {
-    rad_run[k] = 0.0f;
-  }
+        for (int k = 0; k < kBasisRadCap; ++k) {
+          if (k < radial_basis_size) {
+            value += rad_run[k] * descriptor_coefficients[coefficient_base + k];
+          }
+        }
+        q_rad[n] += value;
+      }
+    }
+  };
   int radial_run_type = -1;
 
   for (int slot = edge_lane; slot < radial_count; slot += kSubwarpEdges) {
@@ -1043,23 +1047,7 @@ __global__ void build_descriptor_core_subwarp(
     const float cutoff_radial = cutoff_radial_pair[type1 * num_types + type2];
     if (type2 != radial_run_type) {
       if (radial_run_type >= 0) {
-        const int type_pair = type1 * num_types + radial_run_type;
-#pragma unroll
-        for (int n = 0; n < kNRadCap; ++n) {
-          if (StaticNRad > 0 || n < n_rad_count) {
-            const int coefficient_base =
-                type_pair * radial_basis_count + n * radial_basis_size;
-            float value = 0.0f;
-#pragma unroll
-            for (int k = 0; k < kBasisRadCap; ++k) {
-              if (StaticBasisRad > 0 || k < radial_basis_size) {
-                value +=
-                    rad_run[k] * descriptor_coefficients[coefficient_base + k];
-              }
-            }
-            q_rad[n] += value;
-          }
-        }
+        flush(radial_run_type);
 #pragma unroll
         for (int k = 0; k < kBasisRadCap; ++k) {
           rad_run[k] = 0.0f;
@@ -1091,12 +1079,12 @@ __global__ void build_descriptor_core_subwarp(
     float t_minus_2 = 1.0f;
     float t_minus_1 = x;
     rad_run[0] += fc;
-    if (StaticBasisRad > 1 || radial_basis_size > 1) {
+    if (radial_basis_size > 1) {
       rad_run[1] += (x + 1.0f) * half_fc;
     }
 #pragma unroll
     for (int k = 2; k < kBasisRadCap; ++k) {
-      if (StaticBasisRad > 0 || k < radial_basis_size) {
+      if (k < radial_basis_size) {
         const float t = 2.0f * x * t_minus_1 - t_minus_2;
         t_minus_2 = t_minus_1;
         t_minus_1 = t;
@@ -1106,27 +1094,12 @@ __global__ void build_descriptor_core_subwarp(
   }
 
   if (radial_run_type >= 0) {
-    const int type_pair = type1 * num_types + radial_run_type;
-#pragma unroll
-    for (int n = 0; n < kNRadCap; ++n) {
-      if (StaticNRad > 0 || n < n_rad_count) {
-        const int coefficient_base =
-            type_pair * radial_basis_count + n * radial_basis_size;
-        float value = 0.0f;
-#pragma unroll
-        for (int k = 0; k < kBasisRadCap; ++k) {
-          if (StaticBasisRad > 0 || k < radial_basis_size) {
-            value += rad_run[k] * descriptor_coefficients[coefficient_base + k];
-          }
-        }
-        q_rad[n] += value;
-      }
-    }
+    flush(radial_run_type);
   }
 
 #pragma unroll
   for (int n = 0; n < kNRadCap; ++n) {
-    if (StaticNRad > 0 || n < n_rad_count) {
+    if (n < n_rad_count) {
       const float sum_n = subwarp4_sum(subwarp_mask, q_rad[n]);
       if (edge_lane == 0) {
         descriptors[atom + atom_stride * n] = sum_n;
@@ -1140,30 +1113,17 @@ __global__ void build_descriptor_core_subwarp(
 
   const int radial_dim = n_rad_count;
   const int angular_order_count =
-      StaticNAng > 0 ? StaticNAng : (n_max_angular_arg + 1);
+      Fixed ? kOrderTile : (n_max_angular_arg + 1);
   const int angular_basis_size =
-      StaticBasisAng > 0 ? StaticBasisAng : (basis_size_angular_arg + 1);
+      Fixed ? kBasisRadCap : (basis_size_angular_arg + 1);
   const int angular_coefficient_offset = num_type_pairs * radial_basis_count;
   const int angular_basis_count = angular_order_count * angular_basis_size;
   const int angular_count = nn_angular[atom];
 
   for (int n_base = 0; n_base < angular_order_count; n_base += kOrderTile) {
     const int active_orders =
-        StaticNAng > 0
-            ? kOrderTile
-            : (n_base + kOrderTile <= angular_order_count
-                   ? kOrderTile
-                   : angular_order_count - n_base);
-
-    float s_loc[kOrderTile][6];
-#pragma unroll
-    for (int t = 0; t < kOrderTile; ++t) {
-#pragma unroll
-      for (int c = 0; c < 6; ++c) {
-        s_loc[t][c] = 0.0f;
-      }
-    }
-
+        Fixed ? kOrderTile : min(kOrderTile, angular_order_count - n_base);
+    float s_loc[kOrderTile][6] = {};
     for (int slot_base = 0; slot_base < angular_count;
          slot_base += kSubwarpEdges) {
       const int slot = slot_base + edge_lane;
@@ -1174,11 +1134,7 @@ __global__ void build_descriptor_core_subwarp(
       float x12 = 0.0f;
       float y12 = 0.0f;
       float z12 = 0.0f;
-      float gn[kOrderTile];
-#pragma unroll
-      for (int t = 0; t < kOrderTile; ++t) {
-        gn[t] = 0.0f;
-      }
+      float gn[kOrderTile] = {};
 
       if (slot < angular_count) {
         const int offset = atom + atom_stride * slot;
@@ -1225,46 +1181,23 @@ __global__ void build_descriptor_core_subwarp(
           const int coefficient_base =
               angular_coefficient_offset + type_pair * angular_basis_count +
               n_base * angular_basis_size;
-          constexpr int kAngBasisLoop = StaticBasisAng > 0 ? StaticBasisAng : 0;
-          if constexpr (kAngBasisLoop > 0) {
+          for (int k = 0; k < angular_basis_size; ++k) {
+            float fn = fc;
+            if (k == 1) {
+              fn = (x + 1.0f) * half_fc;
+            } else if (k >= 2) {
+              const float t = 2.0f * x * t_minus_1 - t_minus_2;
+              t_minus_2 = t_minus_1;
+              t_minus_1 = t;
+              fn = (t + 1.0f) * half_fc;
+            }
 #pragma unroll
-            for (int k = 0; k < kAngBasisLoop; ++k) {
-              float fn = fc;
-              if (k == 1) {
-                fn = (x + 1.0f) * half_fc;
-              } else if (k >= 2) {
-                const float t = 2.0f * x * t_minus_1 - t_minus_2;
-                t_minus_2 = t_minus_1;
-                t_minus_1 = t;
-                fn = (t + 1.0f) * half_fc;
-              }
-#pragma unroll
-              for (int tile = 0; tile < kOrderTile; ++tile) {
+            for (int tile = 0; tile < kOrderTile; ++tile) {
+              if (tile < active_orders) {
                 gn[tile] +=
                     fn *
                     descriptor_coefficients[
                         coefficient_base + tile * angular_basis_size + k];
-              }
-            }
-          } else {
-            for (int k = 0; k < angular_basis_size; ++k) {
-              float fn = fc;
-              if (k == 1) {
-                fn = (x + 1.0f) * half_fc;
-              } else if (k >= 2) {
-                const float t = 2.0f * x * t_minus_1 - t_minus_2;
-                t_minus_2 = t_minus_1;
-                t_minus_1 = t;
-                fn = (t + 1.0f) * half_fc;
-              }
-#pragma unroll
-              for (int tile = 0; tile < kOrderTile; ++tile) {
-                if (tile < active_orders) {
-                  gn[tile] +=
-                      fn *
-                      descriptor_coefficients[
-                          coefficient_base + tile * angular_basis_size + k];
-                }
               }
             }
           }
@@ -1280,7 +1213,7 @@ __global__ void build_descriptor_core_subwarp(
         eval_harmonics_lane4(edge_lane, ex, ey, ez, y_vals);
 #pragma unroll
         for (int tile = 0; tile < kOrderTile; ++tile) {
-          if (StaticNAng > 0 || tile < active_orders) {
+          if (tile < active_orders) {
             const float ge = __shfl_sync(subwarp_mask, gn[tile], src_lane);
 #pragma unroll
             for (int c = 0; c < 6; ++c) {
@@ -1294,7 +1227,7 @@ __global__ void build_descriptor_core_subwarp(
     const int abc_base = edge_lane * 6;
 #pragma unroll
     for (int tile = 0; tile < kOrderTile; ++tile) {
-      if (StaticNAng == 0 && tile >= active_orders) {
+      if (tile >= active_orders) {
         continue;
       }
       const int n = n_base + tile;
@@ -1482,77 +1415,50 @@ void build_descriptor_core_from_positions_on_device(
   if (path != structure::RadialPath::scalar) {
     const int subwarp_blocks =
         (atom_count + kSubwarpAtomsPerBlock - 1) / kSubwarpAtomsPerBlock;
-    if (subwarp_blocks > 0) {
-      const auto launch_subwarp = [&](auto has_ang_tag,
-                                      auto n_rad_tag,
-                                      auto b_rad_tag,
-                                      auto n_ang_tag,
-                                      auto b_ang_tag) {
-        constexpr bool kHasAng = decltype(has_ang_tag)::value;
-        constexpr int kNRad = decltype(n_rad_tag)::value;
-        constexpr int kBRad = decltype(b_rad_tag)::value;
-        constexpr int kNAng = decltype(n_ang_tag)::value;
-        constexpr int kBAng = decltype(b_ang_tag)::value;
-        build_descriptor_core_subwarp<kHasAng, kNRad, kBRad, kNAng, kBAng>
-            <<<subwarp_blocks, kSubwarpBlockSize, 0, stream>>>(
-            atom_count,
-            static_cast<int>(workspace_view.atom_capacity),
-            protocol.descriptor_dim,
-            protocol.num_types,
-            protocol.num_types * protocol.num_types,
-            protocol.n_max_radial,
-            protocol.basis_size_radial,
-            protocol.n_max_angular,
-            protocol.basis_size_angular,
-            protocol.body_channels.l_max_3body,
-            kHasAng && protocol.body_channels.has_q_222 ? 1 : 0,
-            kHasAng && protocol.body_channels.has_q_1111 ? 1 : 0,
-            kHasAng && protocol.body_channels.has_q_112 ? 1 : 0,
-            kHasAng && protocol.body_channels.has_q_123 ? 1 : 0,
-            kHasAng && protocol.body_channels.has_q_233 ? 1 : 0,
-            kHasAng && protocol.body_channels.has_q_134 ? 1 : 0,
-            kHasAng ? protocol.body_channels.abc_count() : 0,
-            model_view.cutoff_radial_pair,
-            model_view.cutoff_angular_pair,
-            box,
-            workspace_view.types,
-            workspace_view.positions_soa3,
-            workspace_view.nn_radial,
-            workspace_view.nl_radial_slot_major,
-            workspace_view.nn_angular,
-            workspace_view.nl_angular_slot_major,
-            workspace_view.r12_angular,
-            workspace_view.f12x,
-            workspace_view.f12y,
-            workspace_view.f12z,
-            model_view.descriptor_coefficients_type_pair_major,
-            workspace_view.sum_fxyz,
-            workspace_view.descriptors);
-      };
-      if (has_angular) {
-        if (path == structure::RadialPath::fixed_4_8) {
-          launch_subwarp(
-              std::true_type{},
-              std::integral_constant<int, 5>{},
-              std::integral_constant<int, 9>{},
-              std::integral_constant<int, 5>{},
-              std::integral_constant<int, 9>{});
-        } else {
-          launch_subwarp(
-              std::true_type{},
-              std::integral_constant<int, 0>{},
-              std::integral_constant<int, 0>{},
-              std::integral_constant<int, 0>{},
-              std::integral_constant<int, 0>{});
-        }
-      } else {
-        launch_subwarp(
-            std::false_type{},
-            std::integral_constant<int, 0>{},
-            std::integral_constant<int, 0>{},
-            std::integral_constant<int, 0>{},
-            std::integral_constant<int, 0>{});
-      }
+    const auto launch_subwarp = [&](auto angular_tag, auto fixed_tag) {
+      constexpr bool kHasAng = decltype(angular_tag)::value;
+      build_descriptor_core_subwarp<kHasAng, decltype(fixed_tag)::value>
+          <<<subwarp_blocks, kSubwarpBlockSize, 0, stream>>>(
+          atom_count,
+          static_cast<int>(workspace_view.atom_capacity),
+          protocol.descriptor_dim,
+          protocol.num_types,
+          protocol.num_types * protocol.num_types,
+          protocol.n_max_radial,
+          protocol.basis_size_radial,
+          protocol.n_max_angular,
+          protocol.basis_size_angular,
+          protocol.body_channels.l_max_3body,
+          kHasAng && protocol.body_channels.has_q_222 ? 1 : 0,
+          kHasAng && protocol.body_channels.has_q_1111 ? 1 : 0,
+          kHasAng && protocol.body_channels.has_q_112 ? 1 : 0,
+          kHasAng && protocol.body_channels.has_q_123 ? 1 : 0,
+          kHasAng && protocol.body_channels.has_q_233 ? 1 : 0,
+          kHasAng && protocol.body_channels.has_q_134 ? 1 : 0,
+          kHasAng ? protocol.body_channels.abc_count() : 0,
+          model_view.cutoff_radial_pair,
+          model_view.cutoff_angular_pair,
+          box,
+          workspace_view.types,
+          workspace_view.positions_soa3,
+          workspace_view.nn_radial,
+          workspace_view.nl_radial_slot_major,
+          workspace_view.nn_angular,
+          workspace_view.nl_angular_slot_major,
+          workspace_view.r12_angular,
+          workspace_view.f12x,
+          workspace_view.f12y,
+          workspace_view.f12z,
+          model_view.descriptor_coefficients_type_pair_major,
+          workspace_view.sum_fxyz,
+          workspace_view.descriptors);
+    };
+    if (!has_angular) {
+      launch_subwarp(std::false_type{}, std::false_type{});
+    } else if (path == structure::RadialPath::fixed_4_8) {
+      launch_subwarp(std::true_type{}, std::true_type{});
+    } else {
+      launch_subwarp(std::true_type{}, std::false_type{});
     }
     check_cuda(cudaGetLastError(),
                "build descriptor core subwarp kernel launch failed");

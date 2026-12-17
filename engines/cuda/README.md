@@ -92,6 +92,10 @@ internal-neighbor builder 支持正交和 triclinic 全周期盒子。它在 fra
 
 ## Descriptor、ANN 与力
 
+普通 NEP 的内核选择集中在 `structure_dispatch.hpp`。单盒路径在中心数至少为 16、径向 `n_max ≤ 8`、径向 `basis_size ≤ 12`、三体 `l_max ≤ 4` 时使用每中心四线程的描述符内核，不再设 16384 的上界。径向和角向同时为 4/8 时复用已有编译期常量。其余适用参数共用分块循环，包括 8/12/4。更宽的模型仍有通用路径，模型可用范围由协议解析器决定。
+
+普通 NEP 的 `find_force_batch` 即使只有一帧也走多盒入口。复核单盒四线程内核时应使用外部邻居接口，见 `test_cuda_cpu_triclinic_parity.cpp` 的同构型对照。
+
 `angular_descriptor.cu` 提供普通、spin 和 charge 共用的结构 descriptor core：
 
 - 直接读取 position 和 slot-major neighbor list；
