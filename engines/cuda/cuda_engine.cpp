@@ -1734,6 +1734,8 @@ class CudaModel : public nep_adapters::Model {
           result.total_virial6 != nullptr,
           result.virials_per_atom9 != nullptr,
           needs_spin_transfer);
+      // The schedule is a permutation. Kernels still read current types per atom.
+      force_request.rebuild_type_schedule = !lammps_device_neighbor_cache_.type_schedule_ready;
       force_request.indexed_centers = input.ilist;
       force_request.indexed_center_count = input.inum;
       nep_adapters::cuda_backend::ForcePipelineTimings pipeline_timings;
@@ -1746,6 +1748,7 @@ class CudaModel : public nep_adapters::Model {
           workspace,
           profiler.enabled() ? &pipeline_timings : nullptr,
           stream);
+      lammps_device_neighbor_cache_.type_schedule_ready = lammps_device_neighbor_cache_.valid;
       descriptor_ann_ms = pipeline_timings.descriptor_ann_ms;
       radial_force_ms = pipeline_timings.radial_force_ms;
       angular_force_ms = pipeline_timings.angular_force_ms;

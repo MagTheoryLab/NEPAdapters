@@ -252,13 +252,14 @@ struct LammpsDeviceNeighborCache {
   bool valid = false;
 
   int* cand_counts = nullptr;
-  int* cand_slot_major = nullptr;
+  int* cand_row_major = nullptr;
   int* max_cand_device = nullptr;
   int* host_overflow_pinned = nullptr;
   cudaEvent_t type_check_event = nullptr;
   std::size_t atom_capacity = 0;
   int cand_capacity = 0;
   int cached_max_cand = 0;
+  bool type_schedule_ready = false;
 
   LammpsDeviceNeighborCache() = default;
   ~LammpsDeviceNeighborCache();

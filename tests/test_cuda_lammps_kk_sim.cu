@@ -1132,7 +1132,7 @@ bool run_neighbor_cache_oom_retry_case() {
     cache.valid = true;
     bool threw = false;
     try {
-      // Request >2x total GPU VRAM when growing cand_slot_major (same atom count).
+      // Request >2x total GPU VRAM when growing cand_row_major (same atom count).
       cache.ensure_capacity(base_atoms, kHugeCand, stream);
     } catch (const std::exception&) {
       threw = true;
@@ -1147,7 +1147,7 @@ bool run_neighbor_cache_oom_retry_case() {
       std::cerr << "expected OOM exception from oversized neighbor cache growth\n";
       ok = false;
     }
-    if (cache.cand_slot_major != nullptr || cache.cand_capacity != 0 || cache.valid) {
+    if (cache.cand_row_major != nullptr || cache.cand_capacity != 0 || cache.valid) {
       std::cerr << "neighbor cache state not reset after failed growth\n";
       ok = false;
     }
@@ -1157,7 +1157,7 @@ bool run_neighbor_cache_oom_retry_case() {
       std::cerr << "neighbor cache retry failed: " << error.what() << "\n";
       ok = false;
     }
-    if (cache.cand_counts == nullptr || cache.cand_slot_major == nullptr ||
+    if (cache.cand_counts == nullptr || cache.cand_row_major == nullptr ||
         cache.atom_capacity < base_atoms || cache.cand_capacity < 8) {
       std::cerr << "neighbor cache buffers invalid after retry\n";
       ok = false;
