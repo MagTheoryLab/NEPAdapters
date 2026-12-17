@@ -1459,6 +1459,10 @@ bool run_unfused_zbl_and_edge_cases() {
       }
     }
 
+    double single_center_energy = 0.0;
+    check_cuda(cudaMemcpy(&single_center_energy, d_e, sizeof(double), cudaMemcpyDeviceToHost),
+               "copy single center energy");
+
     // 2. type_map == nullptr with invalid model type must fail with INVALID_ARGUMENT.
     const std::vector<int> bad_types = {0, 5};
     check_cuda(cudaMemcpy(d_types, bad_types.data(), 2 * sizeof(int), cudaMemcpyHostToDevice), "bad raw types");
@@ -1485,6 +1489,15 @@ bool run_unfused_zbl_and_edge_cases() {
     check_cuda(cudaMemcpy(d_numneigh, numneigh.data(), 2 * sizeof(int), cudaMemcpyHostToDevice), "restore numneigh");
     if (nepa_find_force_lammps_device_neighbors(model, &in, &res) != NEPA_STATUS_OK) {
       std::cerr << "inum < nlocal call failed: " << nepa_last_error_message() << "\n";
+      ok = false;
+    }
+
+    double partial_energy = 0.0;
+    check_cuda(cudaMemcpy(&partial_energy, d_e, sizeof(double), cudaMemcpyDeviceToHost),
+               "copy partial list energy");
+    if (!std::isfinite(partial_energy) ||
+        std::abs(partial_energy - single_center_energy) > 1.0e-8) {
+      std::cerr << "inactive center contributed to total energy\n";
       ok = false;
     }
 

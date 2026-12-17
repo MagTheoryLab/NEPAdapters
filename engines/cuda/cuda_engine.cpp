@@ -1430,11 +1430,12 @@ class CudaModel : public nep_adapters::Model {
 
       double total_potential = 0.0;
       double total_raw9[9] = {};
-      for (int atom = 0; atom < input.nlocal; ++atom) {
-        total_potential += potential[static_cast<std::size_t>(atom)];
-        if (result.potential_per_atom != nullptr) {
-          result.potential_per_atom[atom] = potential[static_cast<std::size_t>(atom)];
-        }
+      if (result.potential_per_atom) {
+        std::fill_n(result.potential_per_atom, input.nlocal, 0.0);
+      }
+      for (int atom : staged.active_atom_indices) {
+        total_potential += potential[atom];
+        if (result.potential_per_atom) result.potential_per_atom[atom] = potential[atom];
       }
       for (int atom = 0; atom < atom_capacity; ++atom) {
         for (int d = 0; d < 3; ++d) {

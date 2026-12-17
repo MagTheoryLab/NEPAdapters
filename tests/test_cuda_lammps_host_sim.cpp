@@ -239,6 +239,17 @@ int main() {
     }
   }
 
+  input.inum = 1;
+  ilist[0] = 1;
+  if (nepa_find_force_lammps_neighbors(model, &input, &result) != NEPA_STATUS_OK ||
+      potential_per_atom[0] != 0.0 ||
+      std::abs(total_potential - 0.5 * batch_energy[0]) > 1.0e-10 ||
+      total_potential != potential_per_atom[1]) {
+    std::cerr << "partial center energy mismatch\n";
+    nepa_free_model(model);
+    return EXIT_FAILURE;
+  }
+
   result.forces = nullptr;
   const NepaStatus invalid_status =
       nepa_find_force_lammps_neighbors(model, &input, &result);

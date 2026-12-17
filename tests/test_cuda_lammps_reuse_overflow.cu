@@ -45,7 +45,7 @@ std::string write_model(int radial, int angular) {
   out << "nep4 1 C\ncutoff 5 4 " << radial << " " << angular << "\n"
       << "n_max 0 0\nbasis_size 0 0\nl_max 1 0 0\nANN 2 0\n";
   for (double v : {0.2, -0.1, 0.05, 0.15, 0.01, -0.02, 0.30, -0.25,
-                   0.04, 0.70, -0.15, 0.80, 1.10}) {
+                   0.04, 0.07, -0.015, 0.80, 1.10}) {
     out << v << "\n";
   }
   return path.string();
@@ -59,29 +59,24 @@ int main() {
     return EXIT_FAILURE;
   }
 
-  constexpr int atom_count = 4;
-  constexpr int max_neighbors = 3;
-  const std::vector<int> ilist = {0, 1, 2, 3};
+  // Reproduce the 31 -> ceil(31 * 1.25) = 39 -> 40 angular boundary
+  // without relying on a particular MD trajectory or neighbor rebuild.
+  constexpr int atom_count = 41;
+  constexpr int max_neighbors = atom_count - 1;
+  std::vector<int> ilist, neighbors;
+  std::vector<double> dense_positions;
+  for (int i = 0; i < atom_count; ++i) {
+    ilist.push_back(i);
+    dense_positions.insert(dense_positions.end(),
+        {0.7 * (i % 4), 0.7 * ((i / 4) % 4), 0.7 * (i / 16)});
+    for (int j = 0; j < atom_count; ++j) {
+      if (j != i) neighbors.push_back(j);
+    }
+  }
   const std::vector<int> numneigh(atom_count, max_neighbors);
-  const std::vector<int> neighbors = {
-      1, 2, 3,
-      0, 2, 3,
-      0, 1, 3,
-      0, 1, 2,
-  };
   const std::vector<int> types(atom_count, 0);
-  const std::vector<double> sparse_positions = {
-      0.0, 0.0, 0.0,
-      1.0, 0.0, 0.0,
-      2.0, 0.0, 0.0,
-      8.0, 0.0, 0.0,
-  };
-  const std::vector<double> dense_positions = {
-      0.0, 0.0, 0.0,
-      1.0, 0.0, 0.0,
-      2.0, 0.0, 0.0,
-      3.0, 0.0, 0.0,
-  };
+  auto sparse_positions = dense_positions;
+  sparse_positions.back() = 8.0;
 
   int* d_ilist = copy_to_device(ilist, "copy ilist");
   int* d_numneigh = copy_to_device(numneigh, "copy numneigh");
@@ -148,10 +143,12 @@ int main() {
     nepa_free_model(model);
     return values;
   };
-  const auto reference = run(8, 8, 0);
+  const auto reference = run(64, 64, 0);
+  if (std::abs(reference.front() - reference[dense_positions.size()]) < 1.0e-6)
+    throw std::runtime_error("fixture must resolve the added neighbor");
   for (int generation : {0, 42}) {
-    for (const auto& actual : {run(1, 8, generation), run(8, 1, generation),
-                               run(1, 1, generation)}) {
+    for (const auto& actual : {run(31, 64, generation), run(64, 31, generation),
+                               run(31, 31, generation)}) {
       for (std::size_t i = 0; i < actual.size(); ++i) {
         if (!std::isfinite(actual[i]) || std::abs(actual[i] - reference[i]) > 1e-7)
           throw std::runtime_error("neighbor growth changed forces");

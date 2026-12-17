@@ -57,7 +57,7 @@ kernel 应依赖这些内部契约，不得重复解析模型文本或复制 buf
 CUDA engine 有 2 种输入模式：
 
 1. `find_force_batch` 接受坐标、盒子和结构 metadata，由 internal-neighbor workspace 构建邻居表；
-2. `find_force_lammps_neighbors` 接受 LAMMPS 风格外部邻居表，stage active atom，并复用调用方 topology。
+2. 外部完整邻居表由 `find_force_lammps_neighbors` 或 `find_force_lammps_device_neighbors_ex` 提供。两者采用相同的中心和 ghost 归属，见[外部邻居约定](../../docs/design.md#lammps-kokkos-边界)。
 
 batch box 使用 NEP/GPUMD 3×3 顺序：`ax,bx,cx, ay,by,cy, az,bz,cz`。Triclinic 路径直接使用该矩阵完成 fractional-to-Cartesian 转换。
 
@@ -66,14 +66,14 @@ batch box 使用 NEP/GPUMD 3×3 顺序：`ax,bx,cx, ay,by,cy, az,bz,cz`。Tricli
 `host_staging.*` 负责：
 
 - 将 batch AoS position 转为 SoA position 和 per-structure metadata；
-- 将 LAMMPS 的 `ilist`、`numneigh`、`firstneigh` 转为 active atom index 和 slot-major 邻居数组。
+- 将 LAMMPS 的类型映射到模型类型，按截断筛选邻居行，再由 `DeviceWorkspace::upload_lammps` 上传中心索引、SoA 数据和 slot-major 邻居数组。
 
 ### Device 数据准备
 
 `device_staging.cu` 负责：
 
 - direct batch：复制 raw host array，在 GPU 上执行 AoS-to-SoA 和 `atom_to_structure`；
-- LAMMPS host-neighbor：host 侧先 gather `double**`/`int**` 行，再由 CUDA kernel 完成 type map 与 dense slot-major 邻居打包。
+- LAMMPS device 输入可按邻居代次缓存 row-major 候选行。缓存命中、重建和关闭缓存都用同一个 kernel 按当前距离筛选并转成 slot-major。
 
 ## 邻居表
 
