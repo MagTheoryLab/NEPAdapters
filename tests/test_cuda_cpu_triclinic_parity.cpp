@@ -1,6 +1,7 @@
 #include "nep_adapters/api.h"
 #include "nep_adapters/engines/cpu.hpp"
 #include "nep_adapters/engines/cuda.hpp"
+#include "nep_adapters/virial_order.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -522,18 +523,69 @@ std::vector<Case> make_cases() {
   return cases;
 }
 
+// The batch API uses the multi-box kernel even for a single ordinary NEP frame.
+// Use the same isolated cluster with full rows to exercise the subwarp path.
+bool compare_external(const Case& shape, const std::string& path, Prediction reference) {
+  const int n = static_cast<int>(reference.potential.size());
+  std::vector<int> centers(n), types(n), counts(n, n);
+  std::vector<int*> rows(n, centers.data());
+  std::vector<double*> x(n), forces(n), virials(n);
+  auto positions = shape.positions;
+  Prediction actual;
+  actual.energy.resize(1);
+  actual.potential.resize(n);
+  actual.forces.resize(3 * n);
+  actual.virial.resize(6);
+  actual.per_atom_virial.resize(9 * n);
+  for (int i = 0; i < n; ++i) {
+    centers[i] = i;
+    types[i] = 1 + i % shape.type_cycle;
+    x[i] = positions.data() + 3 * i;
+    forces[i] = actual.forces.data() + 3 * i;
+    virials[i] = actual.per_atom_virial.data() + 9 * i;
+  }
+  int type_map[] = {-1, 0, 1};
+  NepaLammpsNeighborInput input{n, n, centers.data(), counts.data(), rows.data(),
+                                types.data(), type_map, x.data(), nullptr};
+  NepaLammpsNeighborResult output{actual.energy.data(), actual.virial.data(),
+                                  actual.potential.data(), forces.data(), nullptr,
+                                  virials.data(), nullptr};
+  NepaModel* model = nullptr;
+  if (nepa_load_model("cuda", path.c_str(), &model) != NEPA_STATUS_OK) return false;
+  const auto status = nepa_find_force_lammps_neighbors(model, &input, &output);
+  nepa_free_model(model);
+  if (status != NEPA_STATUS_OK) {
+    std::cerr << shape.name << " external: " << nepa_last_error_message() << "\n";
+    return false;
+  }
+  const auto raw = reference.virial;
+  reference.virial.resize(6);
+  for (int c = 0; c < 6; ++c) {
+    reference.virial[c] = nep_adapters::lammps_voigt6_from_nep_compute_raw9(raw.data(), c);
+  }
+  constexpr int order[] = {0, 4, 8, 1, 2, 5, 3, 6, 7};
+  const auto per_atom = reference.per_atom_virial;
+  for (int i = 0; i < n; ++i) {
+    for (int c = 0; c < 9; ++c) {
+      reference.per_atom_virial[9 * i + c] = per_atom[9 * i + order[c]];
+    }
+  }
+  return compare_prediction(shape, reference, actual);
+}
+
 bool check_descriptor_shapes() {
   // Exercise partial warps, every angular order, and both radial array bounds.
-  for (int n = 0; n <= 8; ++n) {
-    const int nr = n == 2 ? 9 : n;
-    const int basis = n == 3 ? 13 : n + 4;
+  for (int index = 0; index <= 10; ++index) {
+    const int n = index <= 8 ? index : 8;
+    const int nr = index == 9 ? 9 : n;
+    const int basis = index == 10 ? 13 : n + 4;
     const int dim = nr + 1 + 5 * (n + 1);
     const int ann = (dim + 2) * 8 * 2 + 1;
     const int coeff = 4 * ((nr + 1) * (basis + 1) + (n + 1) * (n + 5));
     auto values = generated_model_values(ann, coeff, dim);
     for (int i = 0; i < ann + coeff; ++i) values[i] *= i < ann ? 20 : 5;
     Case shape{
-        "orders_" + std::to_string(n),
+        "orders_" + std::to_string(index),
         "nep4 2 C Si\ncutoff 4 3.5 32 32\nn_max " +
             std::to_string(nr) + " " + std::to_string(n) +
             "\nbasis_size " + std::to_string(basis) + " " +
@@ -548,7 +600,9 @@ bool check_descriptor_shapes() {
       return evaluate_batch(engine, model, {17}, {0}, shape.positions,
                             triclinic_box(), {1, 1, 1}, shape.type_cycle);
     };
-    if (!compare_prediction(shape, predict("cpu"), predict("cuda"))) return false;
+    const auto cpu = predict("cpu");
+    if (!compare_prediction(shape, cpu, predict("cuda")) ||
+        !compare_external(shape, model, cpu)) return false;
   }
   return true;
 }
