@@ -580,7 +580,8 @@ bool check_descriptor_shapes() {
     const int nr = index == 9 ? 9 : n;
     const int basis = index == 10 ? 13 : n + 4;
     const int dim = nr + 1 + 5 * (n + 1);
-    const int ann = (dim + 2) * 8 * 2 + 1;
+    const int hidden = index == 8 ? 17 : 8;
+    const int ann = (dim + 2) * hidden * 2 + 1;
     const int coeff = 4 * ((nr + 1) * (basis + 1) + (n + 1) * (n + 5));
     auto values = generated_model_values(ann, coeff, dim);
     for (int i = 0; i < ann + coeff; ++i) values[i] *= i < ann ? 20 : 5;
@@ -589,9 +590,12 @@ bool check_descriptor_shapes() {
         "nep4 2 C Si\ncutoff 4 3.5 32 32\nn_max " +
             std::to_string(nr) + " " + std::to_string(n) +
             "\nbasis_size " + std::to_string(basis) + " " +
-            std::to_string(n + 4) + "\nl_max 4 2 0\nANN 8 0\n" + values_text(values),
+            std::to_string(n + 4) + "\nl_max 4 2 0\nANN " +
+            std::to_string(hidden) + " 0\n" + values_text(values),
         {}, 2.0e-5, 2};
-    for (int i = 0; i < 17; ++i) {
+    // An isolated center still participates in the same shuffles as dense centers.
+    shape.positions = {7.8, 7.5, 5.75};
+    for (int i = 0; i < 16; ++i) {
       shape.positions.insert(shape.positions.end(),
           {1.8 * (i % 3), 1.9 * ((i / 3) % 3), 2.0 * (i / 9) + 0.03 * i});
     }

@@ -1000,13 +1000,10 @@ __global__ void build_descriptor_core_subwarp(
   const int edge_lane = lane >> 3;
   const int atom_in_block = warp * kSubwarpAtomsPerWarp + atom_in_warp;
   const int atom = blockIdx.x * kSubwarpAtomsPerBlock + atom_in_block;
-  const unsigned subwarp_mask = 0x01010101u << atom_in_warp;
-
-  if (atom >= atom_count) {
-    return;
-  }
-  const int type1 = types[atom];
-  if (type1 < 0 || type1 >= num_types) {
+  const int type1 = atom < atom_count ? types[atom] : -1;
+  const bool valid = type1 >= 0 && type1 < num_types;
+  const unsigned warp_mask = __ballot_sync(0xffffffffu, valid);
+  if (!valid) {
     return;
   }
 
@@ -1100,7 +1097,7 @@ __global__ void build_descriptor_core_subwarp(
 #pragma unroll
   for (int n = 0; n < kNRadCap; ++n) {
     if (n < n_rad_count) {
-      const float sum_n = subwarp4_sum(subwarp_mask, q_rad[n]);
+      const float sum_n = subwarp4_sum(warp_mask, q_rad[n]);
       if (edge_lane == 0) {
         descriptors[atom + atom_stride * n] = sum_n;
       }
@@ -1124,13 +1121,11 @@ __global__ void build_descriptor_core_subwarp(
     const int active_orders =
         Fixed ? kOrderTile : min(kOrderTile, angular_order_count - n_base);
     float s_loc[kOrderTile][6] = {};
-    for (int slot_base = 0; slot_base < angular_count;
+    // All eight centers share the shuffle mask. Missing edges keep gn at zero.
+    for (int slot_base = 0;
+         __any_sync(warp_mask, slot_base < angular_count);
          slot_base += kSubwarpEdges) {
       const int slot = slot_base + edge_lane;
-      const int chunk_edges =
-          slot_base + kSubwarpEdges <= angular_count
-              ? kSubwarpEdges
-              : angular_count - slot_base;
       float x12 = 0.0f;
       float y12 = 0.0f;
       float z12 = 0.0f;
@@ -1204,17 +1199,17 @@ __global__ void build_descriptor_core_subwarp(
         }
       }
 
-      for (int e = 0; e < chunk_edges; ++e) {
+      for (int e = 0; e < kSubwarpEdges; ++e) {
         const int src_lane = atom_in_warp + e * kSubwarpAtomsPerWarp;
-        const float ex = __shfl_sync(subwarp_mask, x12, src_lane);
-        const float ey = __shfl_sync(subwarp_mask, y12, src_lane);
-        const float ez = __shfl_sync(subwarp_mask, z12, src_lane);
+        const float ex = __shfl_sync(warp_mask, x12, src_lane);
+        const float ey = __shfl_sync(warp_mask, y12, src_lane);
+        const float ez = __shfl_sync(warp_mask, z12, src_lane);
         float y_vals[6];
         eval_harmonics_lane4(edge_lane, ex, ey, ez, y_vals);
 #pragma unroll
         for (int tile = 0; tile < kOrderTile; ++tile) {
           if (tile < active_orders) {
-            const float ge = __shfl_sync(subwarp_mask, gn[tile], src_lane);
+            const float ge = __shfl_sync(warp_mask, gn[tile], src_lane);
 #pragma unroll
             for (int c = 0; c < 6; ++c) {
               s_loc[tile][c] += y_vals[c] * ge;
@@ -1241,7 +1236,7 @@ __global__ void build_descriptor_core_subwarp(
         }
       }
     }
-    __syncwarp(subwarp_mask);
+    __syncwarp(warp_mask);
 
     for (int tile = edge_lane; tile < active_orders; tile += kSubwarpEdges) {
       const int n = n_base + tile;
@@ -1326,7 +1321,7 @@ __global__ void build_descriptor_core_subwarp(
         }
       }
     }
-    __syncwarp(subwarp_mask);
+    __syncwarp(warp_mask);
   }
 }
 
