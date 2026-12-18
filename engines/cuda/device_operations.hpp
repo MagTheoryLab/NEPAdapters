@@ -2,6 +2,7 @@
 
 #include "device_model.hpp"
 #include "device_workspace.hpp"
+#include "force_request.hpp"
 #include "model_protocol.hpp"
 #include "simulation_box.hpp"
 
@@ -15,24 +16,6 @@ namespace nep_adapters::cuda_backend {
 
 // Internal device-operation interface used by CUDA orchestration and focused
 // kernel tests. The public engine interface remains outside engines/cuda.
-
-// Internal virial placement used by force launchers. Model/output decisions
-// are made by force_pipeline; kernels only receive the placement they need.
-enum class VirialTarget {
-  none,
-  center_atom,
-  neighbor_atom,
-  center_and_neighbor_float_sink,
-};
-
-constexpr bool accumulates_virial(VirialTarget target) {
-  return target != VirialTarget::none;
-}
-
-constexpr bool virial_targets_neighbor(VirialTarget target) {
-  return target == VirialTarget::neighbor_atom ||
-         target == VirialTarget::center_and_neighbor_float_sink;
-}
 
 #if defined(__CUDACC__)
 __device__ __forceinline__ int scheduled_atom_index(
@@ -274,11 +257,6 @@ struct LammpsDeviceNeighborCache {
       cudaStream_t stream = nullptr);
 };
 
-struct NeighborRowBounds {
-  int radial;
-  int angular;
-};
-
 NeighborRowBounds stage_lammps_device_neighbors_on_device(
     const NepaLammpsDeviceNeighborInput& input,
     const ModelProtocol& protocol,
@@ -400,9 +378,8 @@ void accumulate_lammps_radial_forces_on_device(
     const DeviceModel& model,
     DeviceWorkspace& workspace,
     VirialTarget virial_target,
+    bool include_zbl,
     bool accumulate_zbl_energy,
-    bool defer_to_spin = false,
-    bool clear_outputs = true,
     cudaStream_t stream = nullptr);
 
 void accumulate_radial_and_zbl_forces_on_device(

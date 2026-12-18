@@ -1,6 +1,7 @@
 #pragma once
 
 #include "angular_harmonics.cuh"
+#include "model_protocol.hpp"
 #include "radial_basis_device.cuh"
 
 #include <cuda_runtime.h>
@@ -556,17 +557,11 @@ __device__ __forceinline__ void add_pull_scales(
 }
 
 __device__ __noinline__ void build_angular_pull(
-    int l_max_3body,
-    int has_q_222,
-    int has_q_1111,
-    int has_q_112,
-    int has_q_123,
-    int has_q_233,
-    int has_q_134,
+    BodyChannelConfig body,
     const float* sum,
     const float* fp_channels,
     float* pull) {
-  const int abc_count = (l_max_3body + 1) * (l_max_3body + 1) - 1;
+  const int abc_count = (body.l_max_3body + 1) * (body.l_max_3body + 1) - 1;
 #pragma unroll
   for (int alpha = 0; alpha < kCoupledComponents; ++alpha) {
     pull[alpha] = alpha < abc_count
@@ -575,28 +570,28 @@ __device__ __noinline__ void build_angular_pull(
         : 0.0f;
   }
 
-  int channel = l_max_3body;
-  if (has_q_222) {
+  int channel = body.l_max_3body;
+  if (body.has_q_222) {
     add_pull_scales(find_q222_pull(fp_channels[channel], sum), pull);
     ++channel;
   }
-  if (has_q_1111) {
+  if (body.has_q_1111) {
     add_pull_scales(find_q1111_pull(fp_channels[channel], sum), pull);
     ++channel;
   }
-  if (has_q_112) {
+  if (body.has_q_112) {
     add_pull_scales(find_q112_pull(fp_channels[channel], sum), pull);
     ++channel;
   }
-  if (has_q_123) {
+  if (body.has_q_123) {
     add_pull_scales(find_q123_pull(fp_channels[channel], sum), pull);
     ++channel;
   }
-  if (has_q_233) {
+  if (body.has_q_233) {
     add_pull_scales(find_q233_pull(fp_channels[channel], sum), pull);
     ++channel;
   }
-  if (has_q_134) {
+  if (body.has_q_134) {
     add_pull_scales(find_q134_pull(fp_channels[channel], sum), pull);
   }
 }

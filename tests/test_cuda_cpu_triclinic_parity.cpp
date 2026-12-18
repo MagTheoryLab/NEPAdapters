@@ -577,14 +577,23 @@ bool compare_external(const Case& shape, const std::string& path, Prediction ref
 
 bool check_descriptor_shapes() {
   // Exercise partial warps, every angular order, and both radial array bounds.
-  for (int index = 0; index <= 11; ++index) {
-    const int n = index <= 8 ? index : 8;
-    // NEP5 with unequal orders, a type bias and all coupled channels.
-    const bool coupled = index == 11;
-    const int nr = coupled ? 3 : (index == 9 ? 9 : n);
-    const int basis = index == 10 ? 13 : n + 4;
+  struct Shape {
+    int radial, angular, radial_basis, hidden;
+    bool coupled = false;
+  };
+  std::vector<Shape> shapes;
+  for (int n = 0; n <= 8; ++n) {
+    const int hidden = n < 6 ? 8 : (n == 6 ? 16 : 81);
+    shapes.push_back({n, n, n + 4, hidden});
+  }
+  shapes.push_back({9, 8, 12, 81});        // First order above the medium tile.
+  shapes.push_back({12, 8, 16, 50});       // Maximum supported radial shape.
+  shapes.push_back({8, 8, 13, 81});        // Wide basis in a fused block.
+  shapes.push_back({3, 8, 12, 81, true});  // NEP5 with all coupled channels.
+  shapes.push_back({3, 5, 7, 50});         // Compact radial, tiled angular.
+  for (std::size_t index = 0; index < shapes.size(); ++index) {
+    const auto [nr, n, basis, hidden, coupled] = shapes[index];
     const int dim = nr + 1 + (coupled ? 10 : 5) * (n + 1);
-    const int hidden = n >= 6 ? 81 : 8;
     const int ann = (dim + 2) * hidden * 2 + (coupled ? 2 : 0) + 1;
     const int coeff = 4 * ((nr + 1) * (basis + 1) + (n + 1) * (n + 5));
     auto values = generated_model_values(ann, coeff, dim);

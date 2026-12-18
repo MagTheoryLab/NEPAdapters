@@ -1741,8 +1741,7 @@ class CudaModel : public nep_adapters::Model {
           needs_spin_transfer);
       // The schedule is a permutation. Kernels still read current types per atom.
       force_request.rebuild_type_schedule = !lammps_device_neighbor_cache_.type_schedule_ready;
-      force_request.radial_row_bound = row_bounds.radial;
-      force_request.angular_row_bound = row_bounds.angular;
+      force_request.row_bounds = row_bounds;
       force_request.indexed_centers = input.ilist;
       force_request.indexed_center_count = input.inum;
       nep_adapters::cuda_backend::ForcePipelineTimings pipeline_timings;

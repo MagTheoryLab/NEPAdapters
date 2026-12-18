@@ -23,6 +23,13 @@ foreach(backend IN ITEMS cpu cuda)
   endif()
 endforeach()
 
+add_executable(nep_adapters_structure_dispatch_test test_cuda_structure_dispatch.cpp)
+target_include_directories(nep_adapters_structure_dispatch_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/engines/cuda")
+target_link_libraries(nep_adapters_structure_dispatch_test PRIVATE NEPAdapters::nep_adapters)
+add_test(NAME nep_adapters_structure_dispatch_test COMMAND nep_adapters_structure_dispatch_test)
+set_tests_properties(nep_adapters_structure_dispatch_test PROPERTIES LABELS "contract;cuda_host")
+
 if(TARGET NEPAdapters::cpu)
   # CUDA's file parser/host packing is plain C++ and can be checked without a GPU.
   add_executable(nep_adapters_block_format_test

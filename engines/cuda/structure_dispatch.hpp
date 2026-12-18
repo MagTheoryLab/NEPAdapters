@@ -1,5 +1,6 @@
 #pragma once
 
+#include "force_request.hpp"
 #include "model_protocol.hpp"
 
 #include <stdexcept>
@@ -7,46 +8,72 @@
 
 namespace nep_adapters::cuda_backend::structure {
 
-// Counts include order zero. These bounds size register arrays, not model limits.
-inline constexpr int radial_orders = 9;
-inline constexpr int radial_basis = 13;
+// Size register arrays for a range of models. Both forward and reverse passes
+// still use the real order and basis counts for coefficient offsets.
+template <int Orders, int Basis>
+struct RadialTile {
+  static constexpr int orders = Orders;
+  static constexpr int basis = Basis;
 
-enum class RadialPath { scalar, subwarp, fixed_4_8 };
+  static bool fits(const ModelProtocol& p) {
+    return p.n_max_radial < orders && p.basis_size_radial < basis;
+  }
+};
 
-inline RadialPath radial_path(const ModelProtocol& p) {
-  if (p.n_max_radial >= radial_orders || p.basis_size_radial >= radial_basis)
-    return RadialPath::scalar;
-  return p.n_max_radial == 4 && p.basis_size_radial == 8
-      ? RadialPath::fixed_4_8 : RadialPath::subwarp;
+using SmallTile = RadialTile<5, 9>;
+using MediumTile = RadialTile<9, 13>;
+using FullTile = RadialTile<13, 17>;
+
+template <class Launch>
+void dispatch_radial(const ModelProtocol& p, Launch launch) {
+  if (SmallTile::fits(p)) return launch(SmallTile{});
+  if (MediumTile::fits(p)) return launch(MediumTile{});
+  if (FullTile::fits(p)) return launch(FullTile{});
+  throw std::invalid_argument("radial descriptor exceeds supported dimensions");
 }
 
 inline bool extended(const ModelProtocol& p) {
   return p.body_channels.l_max_3body > 4;
 }
 
-inline RadialPath descriptor_path(const ModelProtocol& p, int centers, bool batched) {
-  if (batched || extended(p) || centers < 16)
-    return RadialPath::scalar;
-  const auto path = radial_path(p);
-  if (path == RadialPath::fixed_4_8 &&
-      (p.n_max_angular != 4 || p.basis_size_angular != 8))
-    return RadialPath::subwarp;
-  return path;
+inline bool use_subwarp_descriptor(const ModelProtocol& p, int centers, bool batched) {
+  return !batched && !extended(p) && centers >= 16;
 }
 
+// Sharing a warp across centers is cheaper for small angular expansions.
 inline constexpr int min_center_orders = 7;
+inline constexpr int max_center_orders = 9;
 inline constexpr int center_threads = 128;
 inline constexpr int angular_slots = 64;
 
 inline bool supports_center_force(const ModelProtocol& p) {
   return !p.spin_mode && !p.charge_mode && !p.has_zbl && !p.hidden_neurons2 &&
-      // Narrow layers leave most of the block idle during the network pass.
-      p.hidden_neurons >= center_threads / 2 && p.hidden_neurons <= center_threads &&
-      p.descriptor_dim <= center_threads &&
+      p.hidden_neurons <= center_threads && p.descriptor_dim <= center_threads &&
       p.body_channels.l_max_3body > 0 && !extended(p) &&
-      // Below seven angular orders, splitting work across centers is faster.
       p.n_max_angular + 1 >= min_center_orders &&
-      p.n_max_radial < radial_orders && p.n_max_angular < radial_orders;
+      p.n_max_radial < max_center_orders && p.n_max_angular < max_center_orders;
+}
+
+inline bool use_center_force(const ModelProtocol& p, const ForceEvaluationRequest& request) {
+  if (request.topology != ForceNeighborTopology::external_full ||
+      !request.indexed_centers || request.indexed_center_count <= 0 ||
+      !supports_center_force(p)) {
+    return false;
+  }
+  const int radial = request.row_bounds.radial < 0
+      ? p.neighbor_capacity_radial : request.row_bounds.radial;
+  const int angular = request.row_bounds.angular < 0
+      ? p.neighbor_capacity_angular : request.row_bounds.angular;
+  return radial <= center_threads && angular <= angular_slots;
+}
+
+inline bool fuse_zbl(const ModelProtocol& p, const ForceEvaluationRequest& request) {
+  const bool covered = p.has_zbl && !p.flexible_zbl && !p.use_typewise_cutoff_zbl &&
+      p.zbl_outer <= p.cutoff_radial;
+  if (!covered) return false;
+  return request.topology == ForceNeighborTopology::external_full ||
+      (request.topology == ForceNeighborTopology::single_box_symmetric &&
+       !request.store_potential && request.virial == VirialOutputMode::none);
 }
 
 constexpr int angular_force_lanes(int orders) {

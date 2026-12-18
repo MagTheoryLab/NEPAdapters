@@ -5,14 +5,10 @@
 
 #include <cuda_runtime.h>
 
-#include <algorithm>
 #include <cmath>
-#include <map>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
-#include <utility>
 
 namespace nep_adapters::cuda_backend {
 namespace {
@@ -446,11 +442,20 @@ __global__ void accumulate_qnep_radial_bec(
   }
 }
 
-template <
-    bool IncludeZbl,
-    bool AccumulateZblEnergy,
-    bool VirialToNeighbor,
-    bool FloatVirialSink>
+constexpr int kRadialSubwarpEdges = 4;
+constexpr int kRadialSubwarpAtomsPerWarp = 8;
+constexpr int kRadialSubwarpWarpsPerBlock = 4;
+constexpr int kRadialSubwarpBlockSize = kRadialSubwarpWarpsPerBlock * 32;
+constexpr int kRadialSubwarpAtomsPerBlock =
+    kRadialSubwarpWarpsPerBlock * kRadialSubwarpAtomsPerWarp;
+
+__device__ __forceinline__ float radial_subwarp4_sum(unsigned mask, float val) {
+  val += __shfl_down_sync(mask, val, 16);
+  val += __shfl_down_sync(mask, val, 8);
+  return val;
+}
+
+template <bool IncludeZbl, VirialTarget Output, class Tile>
 __global__ void accumulate_lammps_radial_forces(
     int atom_count,
     int atom_stride,
@@ -471,339 +476,12 @@ __global__ void accumulate_lammps_radial_forces(
     double* __restrict__ potential,
     float* __restrict__ virial_float_soa9,
     double* __restrict__ force_soa3,
-    double* __restrict__ virial_soa9,
-    int accumulate_virial) {
-  static_assert(!(VirialToNeighbor && FloatVirialSink));
-  extern __shared__ float radial_pull_shared[];
-  const int atom = blockIdx.x * blockDim.x + threadIdx.x;
-  if (atom >= atom_count) {
-    return;
-  }
-
-  const int type1 = types[atom];
-  const double x1 = positions_soa3[atom];
-  const double y1 = positions_soa3[atom_stride + atom];
-  const double z1 = positions_soa3[2 * atom_stride + atom];
-  const int basis_count = basis_size_radial + 1;
-  const int radial_basis_count = (n_max_radial + 1) * basis_count;
-  float* radial_pull = radial_pull_shared + threadIdx.x;
-  int pull_type = -1;
-  int zi = 0;
-  float pow_zi = 0.0f;
-  bool zbl_center_initialized = false;
-  float s_pe = 0.0f;
-  const float zbl_outer_squared = zbl_outer * zbl_outer;
-
-  float s_fx = 0.0f;
-  float s_fy = 0.0f;
-  float s_fz = 0.0f;
-  float s_sxx = 0.0f;
-  float s_sxy = 0.0f;
-  float s_sxz = 0.0f;
-  float s_syx = 0.0f;
-  float s_syy = 0.0f;
-  float s_syz = 0.0f;
-  float s_szx = 0.0f;
-  float s_szy = 0.0f;
-  float s_szz = 0.0f;
-
-  for (int slot = 0; slot < nn_radial[atom]; ++slot) {
-    const int pair_offset = atom + atom_stride * slot;
-    const int neighbor = nl_radial[pair_offset];
-    const int type2 = types[neighbor];
-    const float cutoff_radial =
-        cutoff_radial_pair[type1 * num_types + type2];
-    if (type2 != pull_type) {
-      for (int k = 0; k < basis_count; ++k) {
-        radial_pull[k * blockDim.x] = 0.0f;
-      }
-      const int coefficient_base =
-          (type1 * num_types + type2) * radial_basis_count;
-      for (int n = 0; n <= n_max_radial; ++n) {
-        const float center_pull = fp[atom + atom_stride * n];
-        const int coefficient_row = coefficient_base + n * basis_count;
-        for (int k = 0; k < basis_count; ++k) {
-          radial_pull[k * blockDim.x] +=
-              center_pull * descriptor_coefficients[coefficient_row + k];
-        }
-      }
-      pull_type = type2;
-    }
-    float x12 = 0.0f;
-    float y12 = 0.0f;
-    float z12 = 0.0f;
-    minimum_image_delta(
-        box,
-        positions_soa3[neighbor] - x1,
-        positions_soa3[atom_stride + neighbor] - y1,
-        positions_soa3[2 * atom_stride + neighbor] - z1,
-        x12,
-        y12,
-        z12);
-    const float r2 = x12 * x12 + y12 * y12 + z12 * z12;
-    const float r = sqrtf(r2);
-    if (r <= 0.0f || r >= cutoff_radial) {
-      continue;
-    }
-
-    const float rinv = 1.0f / r;
-    RadialDerivativeLadder ladder(cutoff_radial, r);
-    float radial_scale = 0.0f;
-    for (int k = 0; k < basis_count; ++k) {
-      radial_scale += ladder.next(k) * radial_pull[k * blockDim.x];
-    }
-    radial_scale = (radial_scale / cutoff_radial) * rinv;
-    const float f12x = radial_scale * x12;
-    const float f12y = radial_scale * y12;
-    const float f12z = radial_scale * z12;
-
-    s_fx += f12x;
-    s_fy += f12y;
-    s_fz += f12z;
-    atomicAdd(&force_soa3[neighbor], -static_cast<double>(f12x));
-    atomicAdd(
-        &force_soa3[atom_stride + neighbor],
-        -static_cast<double>(f12y));
-    atomicAdd(
-        &force_soa3[2 * atom_stride + neighbor],
-        -static_cast<double>(f12z));
-
-    float zbl_f12x = 0.0f;
-    float zbl_f12y = 0.0f;
-    float zbl_f12z = 0.0f;
-    if constexpr (IncludeZbl) {
-      if (r2 < zbl_outer_squared) {
-        if (!zbl_center_initialized) {
-          zi = atomic_numbers[type1];
-          pow_zi = powf(static_cast<float>(zi), 0.23f);
-          zbl_center_initialized = true;
-        }
-        const int zj = atomic_numbers[type2];
-        const float a_inv =
-            (pow_zi + powf(static_cast<float>(zj), 0.23f)) * 2.134563f;
-        const float zizj = kCoulomb * static_cast<float>(zi * zj);
-        float zbl_f = 0.0f;
-        float zbl_fp = 0.0f;
-        find_f_and_fp_zbl(
-            zizj,
-            a_inv,
-            zbl_inner,
-            zbl_outer,
-            r,
-            rinv,
-            zbl_f,
-            zbl_fp);
-        const float zbl_force_scale = 0.5f * zbl_fp * rinv;
-        zbl_f12x = x12 * zbl_force_scale;
-        zbl_f12y = y12 * zbl_force_scale;
-        zbl_f12z = z12 * zbl_force_scale;
-        s_fx += 2.0f * zbl_f12x;
-        s_fy += 2.0f * zbl_f12y;
-        s_fz += 2.0f * zbl_f12z;
-        if constexpr (AccumulateZblEnergy) {
-          s_pe += 0.5f * zbl_f;
-        }
-      }
-    }
-
-    if constexpr (FloatVirialSink) {
-      atomic_add_per_atom_virial_float(
-          atom_stride,
-          neighbor,
-          x12,
-          y12,
-          z12,
-          f12x,
-          f12y,
-          f12z,
-          virial_float_soa9);
-      if (accumulate_virial) {
-        s_sxx -= x12 * f12x;
-        s_syy -= y12 * f12y;
-        s_szz -= z12 * f12z;
-        s_sxy -= x12 * f12y;
-        s_sxz -= x12 * f12z;
-        s_syx -= y12 * f12x;
-        s_syz -= y12 * f12z;
-        s_szx -= z12 * f12x;
-        s_szy -= z12 * f12y;
-      }
-    } else {
-      if (accumulate_virial) {
-        if constexpr (VirialToNeighbor) {
-          atomicAdd(
-              &virial_soa9[neighbor], -static_cast<double>(x12 * f12x));
-          atomicAdd(
-              &virial_soa9[atom_stride + neighbor],
-              -static_cast<double>(y12 * f12y));
-          atomicAdd(
-              &virial_soa9[2 * atom_stride + neighbor],
-              -static_cast<double>(z12 * f12z));
-          atomicAdd(
-              &virial_soa9[3 * atom_stride + neighbor],
-              -static_cast<double>(x12 * f12y));
-          atomicAdd(
-              &virial_soa9[4 * atom_stride + neighbor],
-              -static_cast<double>(x12 * f12z));
-          atomicAdd(
-              &virial_soa9[5 * atom_stride + neighbor],
-              -static_cast<double>(y12 * f12z));
-          atomicAdd(
-              &virial_soa9[6 * atom_stride + neighbor],
-              -static_cast<double>(y12 * f12x));
-          atomicAdd(
-              &virial_soa9[7 * atom_stride + neighbor],
-              -static_cast<double>(z12 * f12x));
-          atomicAdd(
-              &virial_soa9[8 * atom_stride + neighbor],
-              -static_cast<double>(z12 * f12y));
-        } else {
-          s_sxx -= x12 * f12x;
-          s_syy -= y12 * f12y;
-          s_szz -= z12 * f12z;
-          s_sxy -= x12 * f12y;
-          s_sxz -= x12 * f12z;
-          s_syx -= y12 * f12x;
-          s_syz -= y12 * f12z;
-          s_szx -= z12 * f12x;
-          s_szy -= z12 * f12y;
-        }
-      }
-    }
-    if constexpr (IncludeZbl) {
-      if (accumulate_virial && r2 < zbl_outer_squared) {
-        if constexpr (FloatVirialSink) {
-          atomic_add_per_atom_virial_float(
-              atom_stride,
-              neighbor,
-              x12,
-              y12,
-              z12,
-              zbl_f12x,
-              zbl_f12y,
-              zbl_f12z,
-              virial_float_soa9);
-          s_sxx -= x12 * zbl_f12x;
-          s_syy -= y12 * zbl_f12y;
-          s_szz -= z12 * zbl_f12z;
-          s_sxy -= x12 * zbl_f12y;
-          s_sxz -= x12 * zbl_f12z;
-          s_syx -= y12 * zbl_f12x;
-          s_syz -= y12 * zbl_f12z;
-          s_szx -= z12 * zbl_f12x;
-          s_szy -= z12 * zbl_f12y;
-        } else if constexpr (VirialToNeighbor) {
-          atomicAdd(
-              &virial_soa9[neighbor],
-              -static_cast<double>(x12 * zbl_f12x));
-          atomicAdd(
-              &virial_soa9[atom_stride + neighbor],
-              -static_cast<double>(y12 * zbl_f12y));
-          atomicAdd(
-              &virial_soa9[2 * atom_stride + neighbor],
-              -static_cast<double>(z12 * zbl_f12z));
-          atomicAdd(
-              &virial_soa9[3 * atom_stride + neighbor],
-              -static_cast<double>(x12 * zbl_f12y));
-          atomicAdd(
-              &virial_soa9[4 * atom_stride + neighbor],
-              -static_cast<double>(x12 * zbl_f12z));
-          atomicAdd(
-              &virial_soa9[5 * atom_stride + neighbor],
-              -static_cast<double>(y12 * zbl_f12z));
-          atomicAdd(
-              &virial_soa9[6 * atom_stride + neighbor],
-              -static_cast<double>(y12 * zbl_f12x));
-          atomicAdd(
-              &virial_soa9[7 * atom_stride + neighbor],
-              -static_cast<double>(z12 * zbl_f12x));
-          atomicAdd(
-              &virial_soa9[8 * atom_stride + neighbor],
-              -static_cast<double>(z12 * zbl_f12y));
-        } else {
-          s_sxx -= x12 * zbl_f12x;
-          s_syy -= y12 * zbl_f12y;
-          s_szz -= z12 * zbl_f12z;
-          s_sxy -= x12 * zbl_f12y;
-          s_sxz -= x12 * zbl_f12z;
-          s_syx -= y12 * zbl_f12x;
-          s_syz -= y12 * zbl_f12z;
-          s_szx -= z12 * zbl_f12x;
-          s_szy -= z12 * zbl_f12y;
-        }
-      }
-    }
-  }
-
-  atomicAdd(&force_soa3[atom], static_cast<double>(s_fx));
-  atomicAdd(&force_soa3[atom_stride + atom], static_cast<double>(s_fy));
-  atomicAdd(&force_soa3[2 * atom_stride + atom], static_cast<double>(s_fz));
-  if constexpr (AccumulateZblEnergy) {
-    potential[atom] += static_cast<double>(s_pe);
-  }
-  if (!accumulate_virial) {
-    return;
-  }
-  if constexpr (VirialToNeighbor) {
-    return;
-  }
-  virial_soa9[atom] += static_cast<double>(s_sxx);
-  virial_soa9[atom_stride + atom] += static_cast<double>(s_syy);
-  virial_soa9[2 * atom_stride + atom] += static_cast<double>(s_szz);
-  virial_soa9[3 * atom_stride + atom] += static_cast<double>(s_sxy);
-  virial_soa9[4 * atom_stride + atom] += static_cast<double>(s_sxz);
-  virial_soa9[5 * atom_stride + atom] += static_cast<double>(s_syz);
-  virial_soa9[6 * atom_stride + atom] += static_cast<double>(s_syx);
-  virial_soa9[7 * atom_stride + atom] += static_cast<double>(s_szx);
-  virial_soa9[8 * atom_stride + atom] += static_cast<double>(s_szy);
-}
-
-constexpr int kRadialSubwarpEdges = 4;
-constexpr int kRadialSubwarpAtomsPerWarp = 8;
-constexpr int kRadialSubwarpWarpsPerBlock = 4;
-constexpr int kRadialSubwarpBlockSize = kRadialSubwarpWarpsPerBlock * 32;
-constexpr int kRadialSubwarpAtomsPerBlock =
-    kRadialSubwarpWarpsPerBlock * kRadialSubwarpAtomsPerWarp;
-
-__device__ __forceinline__ float radial_subwarp4_sum(unsigned mask, float val) {
-  val += __shfl_down_sync(mask, val, 16);
-  val += __shfl_down_sync(mask, val, 8);
-  return val;
-}
-
-template <
-    bool IncludeZbl,
-    bool AccumulateZblEnergy,
-    bool AccumulateVirial,
-    bool VirialToNeighbor,
-    bool FloatVirialSink,
-    int StaticNRad,
-    int StaticBasisRad>
-__global__ void accumulate_lammps_radial_forces_subwarp(
-    int atom_count,
-    int atom_stride,
-    int num_types,
-    int n_max_radial_arg,
-    int basis_size_radial_arg,
-    const float* __restrict__ cutoff_radial_pair,
-    float zbl_inner,
-    float zbl_outer,
-    SimulationBox box,
-    const int* __restrict__ types,
-    const int* __restrict__ atomic_numbers,
-    const double* __restrict__ positions_soa3,
-    const int* __restrict__ nn_radial,
-    const int* __restrict__ nl_radial,
-    const float* __restrict__ fp,
-    const float* __restrict__ descriptor_coefficients,
-    double* __restrict__ potential,
-    float* __restrict__ virial_float_soa9,
-    double* __restrict__ force_soa3,
     double* __restrict__ virial_soa9) {
-  static_assert(!(VirialToNeighbor && FloatVirialSink));
-  constexpr int kNRadCap = StaticNRad > 0 ? StaticNRad : structure::radial_orders;
-  constexpr int kBasisCap =
-      StaticBasisRad > 0 ? StaticBasisRad : structure::radial_basis;
+  constexpr bool to_neighbor = Output == VirialTarget::neighbor_atom;
+  constexpr bool per_atom = Output == VirialTarget::center_and_neighbor_float_sink;
+  constexpr bool to_center = Output == VirialTarget::center_atom || per_atom;
+  constexpr int kNRadCap = Tile::orders;
+  constexpr int kBasisCap = Tile::basis;
 
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
@@ -813,7 +491,7 @@ __global__ void accumulate_lammps_radial_forces_subwarp(
   const int atom =
       blockIdx.x * kRadialSubwarpAtomsPerBlock +
       warp * kRadialSubwarpAtomsPerWarp + atom_in_warp;
-  const unsigned subwarp_mask = 0x01010101u << atom_in_warp;
+  const unsigned subwarp_mask = __ballot_sync(0xffffffffu, atom < atom_count);
 
   if (atom >= atom_count) {
     return;
@@ -823,16 +501,15 @@ __global__ void accumulate_lammps_radial_forces_subwarp(
   const double x1 = positions_soa3[atom];
   const double y1 = positions_soa3[atom_stride + atom];
   const double z1 = positions_soa3[2 * atom_stride + atom];
-  const int n_rad_count = StaticNRad > 0 ? StaticNRad : (n_max_radial_arg + 1);
-  const int basis_count =
-      StaticBasisRad > 0 ? StaticBasisRad : (basis_size_radial_arg + 1);
+  const int n_rad_count = n_max_radial + 1;
+  const int basis_count = basis_size_radial + 1;
   const int radial_basis_count = n_rad_count * basis_count;
   const int radial_count = nn_radial[atom];
 
   float fp_center[kNRadCap];
 #pragma unroll
   for (int n = 0; n < kNRadCap; ++n) {
-    if (StaticNRad > 0 || n < n_rad_count) {
+    if (n < n_rad_count) {
       fp_center[n] = fp[atom + atom_stride * n];
     } else {
       fp_center[n] = 0.0f;
@@ -854,15 +531,7 @@ __global__ void accumulate_lammps_radial_forces_subwarp(
   float s_fx = 0.0f;
   float s_fy = 0.0f;
   float s_fz = 0.0f;
-  float s_sxx = 0.0f;
-  float s_sxy = 0.0f;
-  float s_sxz = 0.0f;
-  float s_syx = 0.0f;
-  float s_syy = 0.0f;
-  float s_syz = 0.0f;
-  float s_szx = 0.0f;
-  float s_szy = 0.0f;
-  float s_szz = 0.0f;
+  float virial[9] = {};
 
   for (int slot = edge_lane; slot < radial_count; slot += kRadialSubwarpEdges) {
     const int pair_offset = atom + atom_stride * slot;
@@ -878,12 +547,12 @@ __global__ void accumulate_lammps_radial_forces_subwarp(
           (type1 * num_types + type2) * radial_basis_count;
 #pragma unroll
       for (int n = 0; n < kNRadCap; ++n) {
-        if (StaticNRad > 0 || n < n_rad_count) {
+        if (n < n_rad_count) {
           const float center_pull = fp_center[n];
           const int coefficient_row = coefficient_base + n * basis_count;
 #pragma unroll
           for (int k = 0; k < kBasisCap; ++k) {
-            if (StaticBasisRad > 0 || k < basis_count) {
+            if (k < basis_count) {
               radial_pull[k] +=
                   center_pull * descriptor_coefficients[coefficient_row + k];
             }
@@ -915,7 +584,7 @@ __global__ void accumulate_lammps_radial_forces_subwarp(
     float radial_scale = 0.0f;
 #pragma unroll
     for (int k = 0; k < kBasisCap; ++k) {
-      if (StaticBasisRad > 0 || k < basis_count) {
+      if (k < basis_count) {
         radial_scale += ladder.next(k) * radial_pull[k];
       }
     }
@@ -935,9 +604,29 @@ __global__ void accumulate_lammps_radial_forces_subwarp(
         &force_soa3[2 * atom_stride + neighbor],
         -static_cast<double>(f12z));
 
-    float zbl_f12x = 0.0f;
-    float zbl_f12y = 0.0f;
-    float zbl_f12z = 0.0f;
+    // LAMMPS can request both center totals and neighbor-resolved stress.
+    const auto add_virial = [&](float fx, float fy, float fz) {
+      if constexpr (per_atom) {
+        atomic_add_per_atom_virial_float(
+            atom_stride, neighbor, x12, y12, z12, fx, fy, fz, virial_float_soa9);
+      }
+      if constexpr (to_neighbor) {
+        atomic_add_per_atom_virial_double(
+            atom_stride, neighbor, x12, y12, z12, fx, fy, fz, virial_soa9);
+      }
+      if constexpr (to_center) {
+        virial[0] -= x12 * fx;
+        virial[1] -= y12 * fy;
+        virial[2] -= z12 * fz;
+        virial[3] -= x12 * fy;
+        virial[4] -= x12 * fz;
+        virial[5] -= y12 * fz;
+        virial[6] -= y12 * fx;
+        virial[7] -= z12 * fx;
+        virial[8] -= z12 * fy;
+      }
+    };
+    add_virial(f12x, f12y, f12z);
     if constexpr (IncludeZbl) {
       if (r2 < zbl_outer_squared) {
         if (!zbl_center_initialized) {
@@ -961,109 +650,14 @@ __global__ void accumulate_lammps_radial_forces_subwarp(
             zbl_f,
             zbl_fp);
         const float zbl_force_scale = 0.5f * zbl_fp * rinv;
-        zbl_f12x = x12 * zbl_force_scale;
-        zbl_f12y = y12 * zbl_force_scale;
-        zbl_f12z = z12 * zbl_force_scale;
-        s_fx += 2.0f * zbl_f12x;
-        s_fy += 2.0f * zbl_f12y;
-        s_fz += 2.0f * zbl_f12z;
-        if constexpr (AccumulateZblEnergy) {
-          s_pe += 0.5f * zbl_f;
-        }
-      }
-    }
-
-    if constexpr (FloatVirialSink) {
-      atomic_add_per_atom_virial_float(
-          atom_stride,
-          neighbor,
-          x12,
-          y12,
-          z12,
-          f12x,
-          f12y,
-          f12z,
-          virial_float_soa9);
-      if constexpr (AccumulateVirial) {
-        s_sxx -= x12 * f12x;
-        s_syy -= y12 * f12y;
-        s_szz -= z12 * f12z;
-        s_sxy -= x12 * f12y;
-        s_sxz -= x12 * f12z;
-        s_syx -= y12 * f12x;
-        s_syz -= y12 * f12z;
-        s_szx -= z12 * f12x;
-        s_szy -= z12 * f12y;
-      }
-    } else if constexpr (AccumulateVirial) {
-      if constexpr (VirialToNeighbor) {
-        atomic_add_per_atom_virial_double(
-            atom_stride,
-            neighbor,
-            x12,
-            y12,
-            z12,
-            f12x,
-            f12y,
-            f12z,
-            virial_soa9);
-      } else {
-        s_sxx -= x12 * f12x;
-        s_syy -= y12 * f12y;
-        s_szz -= z12 * f12z;
-        s_sxy -= x12 * f12y;
-        s_sxz -= x12 * f12z;
-        s_syx -= y12 * f12x;
-        s_syz -= y12 * f12z;
-        s_szx -= z12 * f12x;
-        s_szy -= z12 * f12y;
-      }
-    }
-
-    if constexpr (IncludeZbl && AccumulateVirial) {
-      if (r2 < zbl_outer_squared) {
-        if constexpr (FloatVirialSink) {
-          atomic_add_per_atom_virial_float(
-              atom_stride,
-              neighbor,
-              x12,
-              y12,
-              z12,
-              zbl_f12x,
-              zbl_f12y,
-              zbl_f12z,
-              virial_float_soa9);
-          s_sxx -= x12 * zbl_f12x;
-          s_syy -= y12 * zbl_f12y;
-          s_szz -= z12 * zbl_f12z;
-          s_sxy -= x12 * zbl_f12y;
-          s_sxz -= x12 * zbl_f12z;
-          s_syx -= y12 * zbl_f12x;
-          s_syz -= y12 * zbl_f12z;
-          s_szx -= z12 * zbl_f12x;
-          s_szy -= z12 * zbl_f12y;
-        } else if constexpr (VirialToNeighbor) {
-          atomic_add_per_atom_virial_double(
-              atom_stride,
-              neighbor,
-              x12,
-              y12,
-              z12,
-              zbl_f12x,
-              zbl_f12y,
-              zbl_f12z,
-              virial_soa9);
-        } else {
-          s_sxx -= x12 * zbl_f12x;
-          s_syy -= y12 * zbl_f12y;
-          s_szz -= z12 * zbl_f12z;
-          s_sxy -= x12 * zbl_f12y;
-          s_sxz -= x12 * zbl_f12z;
-          s_syx -= y12 * zbl_f12x;
-          s_syz -= y12 * zbl_f12z;
-          s_szx -= z12 * zbl_f12x;
-          s_szy -= z12 * zbl_f12y;
-        }
+        const float zx = x12 * zbl_force_scale;
+        const float zy = y12 * zbl_force_scale;
+        const float zz = z12 * zbl_force_scale;
+        s_fx += 2.0f * zx;
+        s_fy += 2.0f * zy;
+        s_fz += 2.0f * zz;
+        if (potential) s_pe += 0.5f * zbl_f;
+        add_virial(zx, zy, zz);
       }
     }
   }
@@ -1071,38 +665,28 @@ __global__ void accumulate_lammps_radial_forces_subwarp(
   s_fx = radial_subwarp4_sum(subwarp_mask, s_fx);
   s_fy = radial_subwarp4_sum(subwarp_mask, s_fy);
   s_fz = radial_subwarp4_sum(subwarp_mask, s_fz);
-  if constexpr (AccumulateZblEnergy) {
+  if (IncludeZbl && potential) {
     s_pe = radial_subwarp4_sum(subwarp_mask, s_pe);
   }
-  if constexpr (AccumulateVirial && !VirialToNeighbor) {
-    s_sxx = radial_subwarp4_sum(subwarp_mask, s_sxx);
-    s_syy = radial_subwarp4_sum(subwarp_mask, s_syy);
-    s_szz = radial_subwarp4_sum(subwarp_mask, s_szz);
-    s_sxy = radial_subwarp4_sum(subwarp_mask, s_sxy);
-    s_sxz = radial_subwarp4_sum(subwarp_mask, s_sxz);
-    s_syz = radial_subwarp4_sum(subwarp_mask, s_syz);
-    s_syx = radial_subwarp4_sum(subwarp_mask, s_syx);
-    s_szx = radial_subwarp4_sum(subwarp_mask, s_szx);
-    s_szy = radial_subwarp4_sum(subwarp_mask, s_szy);
+  if constexpr (to_center) {
+#pragma unroll
+    for (int c = 0; c < 9; ++c) {
+      virial[c] = radial_subwarp4_sum(subwarp_mask, virial[c]);
+    }
   }
 
   if (edge_lane == 0) {
     atomicAdd(&force_soa3[atom], static_cast<double>(s_fx));
     atomicAdd(&force_soa3[atom_stride + atom], static_cast<double>(s_fy));
     atomicAdd(&force_soa3[2 * atom_stride + atom], static_cast<double>(s_fz));
-    if constexpr (AccumulateZblEnergy) {
+    if (IncludeZbl && potential) {
       potential[atom] += static_cast<double>(s_pe);
     }
-    if constexpr (AccumulateVirial && !VirialToNeighbor) {
-      virial_soa9[atom] += static_cast<double>(s_sxx);
-      virial_soa9[atom_stride + atom] += static_cast<double>(s_syy);
-      virial_soa9[2 * atom_stride + atom] += static_cast<double>(s_szz);
-      virial_soa9[3 * atom_stride + atom] += static_cast<double>(s_sxy);
-      virial_soa9[4 * atom_stride + atom] += static_cast<double>(s_sxz);
-      virial_soa9[5 * atom_stride + atom] += static_cast<double>(s_syz);
-      virial_soa9[6 * atom_stride + atom] += static_cast<double>(s_syx);
-      virial_soa9[7 * atom_stride + atom] += static_cast<double>(s_szx);
-      virial_soa9[8 * atom_stride + atom] += static_cast<double>(s_szy);
+    if constexpr (to_center) {
+#pragma unroll
+      for (int c = 0; c < 9; ++c) {
+        virial_soa9[c * atom_stride + atom] += static_cast<double>(virial[c]);
+      }
     }
   }
 }
@@ -1428,9 +1012,8 @@ void accumulate_lammps_radial_forces_on_device(
     const DeviceModel& model,
     DeviceWorkspace& workspace,
     VirialTarget virial_target,
+    bool include_zbl,
     bool accumulate_zbl_energy,
-    bool defer_to_spin,
-    bool clear_outputs,
     cudaStream_t stream) {
   const bool accumulate_virial = accumulates_virial(virial_target);
   require(atom_count >= 0, "atom_count must be non-negative");
@@ -1438,7 +1021,7 @@ void accumulate_lammps_radial_forces_on_device(
   require(protocol.n_max_radial >= 0, "n_max_radial must be non-negative");
   require(protocol.basis_size_radial >= 0, "basis_size_radial must be non-negative");
   require(protocol.cutoff_radial > 0.0, "radial cutoff must be positive");
-  if (protocol.has_zbl) {
+  if (include_zbl) {
     require(!protocol.flexible_zbl, "flexible ZBL is not supported yet");
     require(protocol.zbl_inner >= 0.0, "ZBL inner cutoff must be non-negative");
     require(protocol.zbl_outer > protocol.zbl_inner,
@@ -1466,7 +1049,7 @@ void accumulate_lammps_radial_forces_on_device(
   }
   require(model_view.descriptor_coefficients_type_pair_major != nullptr,
           "model missing type-pair-major descriptor coefficients");
-  if (protocol.has_zbl) {
+  if (include_zbl) {
     require(model_view.atomic_numbers != nullptr, "model missing atomic numbers");
     require(model_view.atomic_numbers_count >=
                 static_cast<std::size_t>(protocol.num_types),
@@ -1476,260 +1059,33 @@ void accumulate_lammps_radial_forces_on_device(
     }
   }
 
-  if (clear_outputs) {
-    check_cuda(
-        cudaMemsetAsync(
-            view.force_soa3,
-            0,
-            view.atom_capacity * 3 * sizeof(double),
-            stream),
-        "clear force output");
-    if (accumulate_virial) {
-      check_cuda(
-          cudaMemsetAsync(
-              view.virial_soa9,
-              0,
-              view.atom_capacity * 9 * sizeof(double),
-              stream),
-          "clear virial output");
-    }
-  }
-  if (defer_to_spin) {
+  if (atom_count == 0) {
     return;
   }
-
-  const int basis_count = protocol.basis_size_radial + 1;
-  const auto path = structure::radial_path(protocol);
-  if (path != structure::RadialPath::scalar) {
-    const int subwarp_blocks =
-        (atom_count + kRadialSubwarpAtomsPerBlock - 1) /
-        kRadialSubwarpAtomsPerBlock;
-    if (subwarp_blocks > 0) {
-      const auto launch_sw = [&](auto include_zbl_tag,
-                                 auto accumulate_zbl_energy_tag,
-                                 auto accumulate_virial_tag,
-                                 auto virial_to_neighbor_tag,
-                                 auto float_sink_tag) {
-        constexpr bool kIncludeZbl = decltype(include_zbl_tag)::value;
-        constexpr bool kAccumulateZblEnergy =
-            decltype(accumulate_zbl_energy_tag)::value;
-        constexpr bool kAccumulateVirial =
-            decltype(accumulate_virial_tag)::value;
-        constexpr bool kVirialToNeighbor =
-            decltype(virial_to_neighbor_tag)::value;
-        constexpr bool kFloatSink = decltype(float_sink_tag)::value;
-        const auto launch_shape = [&](auto fixed_tag) {
-          constexpr bool fixed = decltype(fixed_tag)::value;
-          accumulate_lammps_radial_forces_subwarp<
-              kIncludeZbl,
-              kAccumulateZblEnergy,
-              kAccumulateVirial,
-              kVirialToNeighbor,
-              kFloatSink,
-              fixed ? 5 : 0,
-              fixed ? 9 : 0><<<subwarp_blocks, kRadialSubwarpBlockSize, 0, stream>>>(
-              atom_count,
-              static_cast<int>(view.atom_capacity),
-              protocol.num_types,
-              protocol.n_max_radial,
-              protocol.basis_size_radial,
-              model_view.cutoff_radial_pair,
-              kIncludeZbl ? static_cast<float>(protocol.zbl_inner) : 0.0f,
-              kIncludeZbl ? static_cast<float>(protocol.zbl_outer) : 0.0f,
-              box,
-              view.types,
-              kIncludeZbl ? model_view.atomic_numbers : nullptr,
-              view.positions_soa3,
-              view.nn_radial,
-              view.nl_radial_slot_major,
-              view.fp,
-              model_view.descriptor_coefficients_type_pair_major,
-              kAccumulateZblEnergy ? view.potential : nullptr,
-              kFloatSink ? view.per_atom_virial_float_soa9 : nullptr,
-              view.force_soa3,
-              view.virial_soa9);
-        };
-        if (path == structure::RadialPath::fixed_4_8) {
-          launch_shape(std::true_type{});
-        } else {
-          launch_shape(std::false_type{});
-        }
-      };
-      const auto launch_sw_outputs = [&](auto include_zbl_tag,
-                                         auto accumulate_zbl_energy_tag) {
-        switch (virial_target) {
-          case VirialTarget::none:
-            launch_sw(
-                include_zbl_tag,
-                accumulate_zbl_energy_tag,
-                std::false_type{},
-                std::false_type{},
-                std::false_type{});
-            break;
-          case VirialTarget::center_atom:
-            launch_sw(
-                include_zbl_tag,
-                accumulate_zbl_energy_tag,
-                std::true_type{},
-                std::false_type{},
-                std::false_type{});
-            break;
-          case VirialTarget::neighbor_atom:
-            launch_sw(
-                include_zbl_tag,
-                accumulate_zbl_energy_tag,
-                std::true_type{},
-                std::true_type{},
-                std::false_type{});
-            break;
-          case VirialTarget::center_and_neighbor_float_sink:
-            launch_sw(
-                include_zbl_tag,
-                accumulate_zbl_energy_tag,
-                std::true_type{},
-                std::false_type{},
-                std::true_type{});
-            break;
-        }
-      };
-      if (protocol.has_zbl) {
-        if (accumulate_zbl_energy) {
-          launch_sw_outputs(std::true_type{}, std::true_type{});
-        } else {
-          launch_sw_outputs(std::true_type{}, std::false_type{});
-        }
+  const int blocks =
+      (atom_count + kRadialSubwarpAtomsPerBlock - 1) / kRadialSubwarpAtomsPerBlock;
+  const auto launch = [&](auto zbl, auto output, auto tile) {
+    accumulate_lammps_radial_forces<
+        decltype(zbl)::value, decltype(output)::value, decltype(tile)>
+        <<<blocks, kRadialSubwarpBlockSize, 0, stream>>>(
+            atom_count, static_cast<int>(view.atom_capacity), protocol.num_types,
+            protocol.n_max_radial, protocol.basis_size_radial, model_view.cutoff_radial_pair,
+            static_cast<float>(protocol.zbl_inner), static_cast<float>(protocol.zbl_outer),
+            box, view.types, include_zbl ? model_view.atomic_numbers : nullptr,
+            view.positions_soa3, view.nn_radial, view.nl_radial_slot_major, view.fp,
+            model_view.descriptor_coefficients_type_pair_major,
+            include_zbl && accumulate_zbl_energy ? view.potential : nullptr,
+            view.per_atom_virial_float_soa9, view.force_soa3, view.virial_soa9);
+  };
+  dispatch_virial_target(virial_target, [&](auto output) {
+    structure::dispatch_radial(protocol, [&](auto tile) {
+      if (include_zbl) {
+        launch(std::true_type{}, output, tile);
       } else {
-        launch_sw_outputs(std::false_type{}, std::false_type{});
+        launch(std::false_type{}, output, tile);
       }
-    }
-    check_cuda(
-        cudaGetLastError(),
-        "accumulate LAMMPS radial forces subwarp kernel launch failed");
-    return;
-  }
-
-  int threads = 64;
-  std::size_t shared_bytes =
-      static_cast<std::size_t>(threads) * basis_count * sizeof(float);
-  constexpr std::size_t kPortableDefaultSharedBytes = 48 * 1024;
-  std::size_t optin_shared_bytes = kPortableDefaultSharedBytes;
-  int device = 0;
-  if (shared_bytes > kPortableDefaultSharedBytes) {
-    check_cuda(cudaGetDevice(&device), "get CUDA device for radial pull");
-    cudaDeviceProp device_properties{};
-    check_cuda(
-        cudaGetDeviceProperties(&device_properties, device),
-        "get CUDA device properties for radial pull");
-    optin_shared_bytes = std::max(
-        static_cast<std::size_t>(device_properties.sharedMemPerBlock),
-        static_cast<std::size_t>(device_properties.sharedMemPerBlockOptin));
-    while (threads > 1 && shared_bytes > optin_shared_bytes) {
-      threads /= 2;
-      shared_bytes =
-          static_cast<std::size_t>(threads) * basis_count * sizeof(float);
-    }
-  }
-  require(shared_bytes <= optin_shared_bytes,
-          "radial pull state exceeds the CUDA shared-memory limit");
-  const bool needs_shared_memory_optin =
-      shared_bytes > kPortableDefaultSharedBytes;
-  const int blocks = (atom_count + threads - 1) / threads;
-  if (blocks > 0) {
-    const auto launch = [&](auto include_zbl_tag,
-                            auto accumulate_zbl_energy_tag,
-                            auto virial_to_neighbor_tag,
-                            auto float_sink_tag) {
-      constexpr bool kIncludeZbl = decltype(include_zbl_tag)::value;
-      constexpr bool kAccumulateZblEnergy =
-          decltype(accumulate_zbl_energy_tag)::value;
-      constexpr bool kVirialToNeighbor =
-          decltype(virial_to_neighbor_tag)::value;
-      constexpr bool kFloatSink = decltype(float_sink_tag)::value;
-      if (needs_shared_memory_optin) {
-        static std::mutex attr_mutex;
-        static std::map<std::pair<int, const void*>, std::size_t> configured;
-        const void* kernel = reinterpret_cast<const void*>(
-            accumulate_lammps_radial_forces<
-                kIncludeZbl,
-                kAccumulateZblEnergy,
-                kVirialToNeighbor,
-                kFloatSink>);
-        std::lock_guard<std::mutex> lock(attr_mutex);
-        auto& high_water = configured[std::make_pair(device, kernel)];
-        if (shared_bytes > high_water) {
-          check_cuda(
-              cudaFuncSetAttribute(
-                  kernel,
-                  cudaFuncAttributeMaxDynamicSharedMemorySize,
-                  static_cast<int>(shared_bytes)),
-              "configure radial pull shared memory");
-          high_water = shared_bytes;
-        }
-      }
-      accumulate_lammps_radial_forces<
-          kIncludeZbl,
-          kAccumulateZblEnergy,
-          kVirialToNeighbor,
-          kFloatSink><<<blocks, threads, shared_bytes, stream>>>(
-          atom_count,
-          static_cast<int>(view.atom_capacity),
-          protocol.num_types,
-          protocol.n_max_radial,
-          protocol.basis_size_radial,
-          model_view.cutoff_radial_pair,
-          kIncludeZbl ? static_cast<float>(protocol.zbl_inner) : 0.0f,
-          kIncludeZbl ? static_cast<float>(protocol.zbl_outer) : 0.0f,
-          box,
-          view.types,
-          kIncludeZbl ? model_view.atomic_numbers : nullptr,
-          view.positions_soa3,
-          view.nn_radial,
-          view.nl_radial_slot_major,
-          view.fp,
-          model_view.descriptor_coefficients_type_pair_major,
-          kAccumulateZblEnergy ? view.potential : nullptr,
-          kFloatSink ? view.per_atom_virial_float_soa9 : nullptr,
-          view.force_soa3,
-          view.virial_soa9,
-          accumulate_virial ? 1 : 0);
-    };
-    const auto launch_outputs = [&](auto include_zbl_tag,
-                                    auto accumulate_zbl_energy_tag) {
-      switch (virial_target) {
-        case VirialTarget::none:
-        case VirialTarget::center_atom:
-          launch(
-              include_zbl_tag,
-              accumulate_zbl_energy_tag,
-              std::false_type{},
-              std::false_type{});
-          break;
-        case VirialTarget::neighbor_atom:
-          launch(
-              include_zbl_tag,
-              accumulate_zbl_energy_tag,
-              std::true_type{},
-              std::false_type{});
-          break;
-        case VirialTarget::center_and_neighbor_float_sink:
-          launch(
-              include_zbl_tag,
-              accumulate_zbl_energy_tag,
-              std::false_type{},
-              std::true_type{});
-          break;
-      }
-    };
-    if (protocol.has_zbl) {
-      if (accumulate_zbl_energy) {
-        launch_outputs(std::true_type{}, std::true_type{});
-      } else {
-        launch_outputs(std::true_type{}, std::false_type{});
-      }
-    } else {
-      launch_outputs(std::false_type{}, std::false_type{});
-    }
-  }
+    });
+  });
   check_cuda(cudaGetLastError(), "accumulate LAMMPS radial forces kernel launch failed");
 }
 

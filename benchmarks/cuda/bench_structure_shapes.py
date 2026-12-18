@@ -32,7 +32,7 @@ def prepare(directory):
     cases = []
     with (directory / "matrix.in").open("w") as stream:
         for shape in [(2, 2, 6, 6, 4), (4, 4, 8, 8, 4), (6, 6, 10, 10, 4), (8, 8, 12, 12, 4),
-                      (9, 8, 13, 12, 4), (4, 4, 8, 8, 5)]:
+                      (9, 8, 13, 12, 4), (12, 8, 16, 12, 4), (4, 4, 8, 8, 5)]:
             name = "_".join(map(str, shape))
             write_model(directory / name, *shape)
             for nx in ((16, 17, 64) if shape[0] == 8 else (16, 17)):

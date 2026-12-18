@@ -1,5 +1,8 @@
 #pragma once
 
+#include "angular_harmonics.cuh"
+#include "model_protocol.hpp"
+
 #include <cuda_runtime.h>
 
 namespace nep_adapters::cuda_backend {
@@ -201,6 +204,29 @@ __device__ __forceinline__ float find_q_134(const float* s) {
          0.255161500704030f *
              (s[1] * s[11] * s[20] + s[1] * s[12] * s[21] -
               s[2] * s[12] * s[20] + s[2] * s[11] * s[21]);
+}
+
+// A channel contains all orders. Consecutive orders are contiguous in the
+// center kernel and separated by atom_capacity in the staged descriptor.
+template <int MaxL>
+__device__ __forceinline__ void write_angular_channels(
+    BodyChannelConfig body, const float* sums, float* first, int channel_stride) {
+  int channel = 0;
+  const auto write = [&](float value) { first[channel++ * channel_stride] = value; };
+  if (body.l_max_3body >= 1) write(find_q_l1(sums));
+  if (body.l_max_3body >= 2) write(find_q_l2(sums));
+  if (body.l_max_3body >= 3) write(find_q_l3(sums));
+  if (body.l_max_3body >= 4) write(find_q_l4(sums));
+  if constexpr (MaxL >= 5) write(angular_harmonics::invariant<5>(sums));
+  if constexpr (MaxL >= 6) write(angular_harmonics::invariant<6>(sums));
+  if constexpr (MaxL >= 7) write(angular_harmonics::invariant<7>(sums));
+  if constexpr (MaxL >= 8) write(angular_harmonics::invariant<8>(sums));
+  if (body.has_q_222) write(find_q_222(sums));
+  if (body.has_q_1111) write(find_q_1111(sums));
+  if (body.has_q_112) write(find_q_112(sums));
+  if (body.has_q_123) write(find_q_123(sums));
+  if (body.has_q_233) write(find_q_233(sums));
+  if (body.has_q_134) write(find_q_134(sums));
 }
 
 }  // namespace

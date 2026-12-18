@@ -16,7 +16,7 @@ namespace nep_adapters::cuda_backend {
 namespace {
 
 constexpr int kPreferredDescriptorBlockSize = 128;
-constexpr int kMaxRadialBasisCount = 17;
+constexpr int kMaxRadialBasisCount = structure::FullTile::basis;
 
 void check_cuda(cudaError_t status, const char* message) {
   if (status != cudaSuccess) {
@@ -29,15 +29,6 @@ void require(bool condition, const char* message) {
   if (!condition) {
     throw std::runtime_error(message);
   }
-}
-
-__device__ __forceinline__ void write_descriptor_value(
-    int atom,
-    int atom_stride,
-    int descriptor_index,
-    float value,
-    float* descriptors) {
-  descriptors[atom + atom_stride * descriptor_index] = value;
 }
 
 __device__ __forceinline__ void flush_radial_type_run(
@@ -80,20 +71,13 @@ template <bool HasAngular, int MaxL, int Lanes>
 __device__ __forceinline__ void build_structural_descriptor_core(
     int atom,
     int atom_stride,
-    int descriptor_dim,
     int num_types,
     int num_type_pairs,
     int n_max_radial,
     int basis_size_radial,
     int n_max_angular,
     int basis_size_angular,
-    int l_max_3body,
-    int has_q_222,
-    int has_q_1111,
-    int has_q_112,
-    int has_q_123,
-    int has_q_233,
-    int has_q_134,
+    BodyChannelConfig body,
     int abc_count,
     const float* __restrict__ cutoff_radial_pair,
     const float* __restrict__ cutoff_angular_pair,
@@ -319,7 +303,7 @@ __device__ __forceinline__ void build_structural_descriptor_core(
       const float y12 = dy * rinv;
       const float z12 = dz * rinv;
       if constexpr (MaxL == 4) {
-        if (l_max_3body >= 1) {
+        if (body.l_max_3body >= 1) {
 #pragma unroll
           for (int tile = 0; tile < AngularOrderTile; ++tile) {
             if (tile < active_orders) {
@@ -333,7 +317,7 @@ __device__ __forceinline__ void build_structural_descriptor_core(
         const float z2 = z12 * z12;
         const float x2m = x12 * x12 - y12 * y12;
         const float xy2 = 2.0f * x12 * y12;
-        if (l_max_3body >= 2) {
+        if (body.l_max_3body >= 2) {
           const float h3 = -1.0f + 3.0f * z2;
           const float h4 = z12 * x12;
           const float h5 = z12 * y12;
@@ -349,7 +333,7 @@ __device__ __forceinline__ void build_structural_descriptor_core(
             }
           }
         }
-        if (l_max_3body >= 3) {
+        if (body.l_max_3body >= 3) {
           const float x3 = x12 * x2m - y12 * xy2;
           const float y3 = x12 * xy2 + y12 * x2m;
           const float h8 = (-3.0f + 5.0f * z2) * z12;
@@ -371,7 +355,7 @@ __device__ __forceinline__ void build_structural_descriptor_core(
               s[tile][14] += y3 * g;
             }
           }
-          if (l_max_3body >= 4) {
+          if (body.l_max_3body >= 4) {
             const float h15 = 3.0f - 30.0f * z2 + 35.0f * z2 * z2;
             const float f7z3 = (-3.0f + 7.0f * z2) * z12;
             const float h16 = f7z3 * x12;
@@ -452,159 +436,9 @@ __device__ __forceinline__ void build_structural_descriptor_core(
         }
       }
 
-      if (l_max_3body >= 1) {
-        write_descriptor_value(
-            atom,
-            atom_stride,
-            radial_dim + n,
-            find_q_l1(s_order),
-            descriptors);
-      }
-      if (l_max_3body >= 2) {
-        const int descriptor_index = radial_dim + angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom,
-              atom_stride,
-              descriptor_index,
-              find_q_l2(s_order),
-              descriptors);
-        }
-      }
-      if (l_max_3body >= 3) {
-        const int descriptor_index =
-            radial_dim + 2 * angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom,
-              atom_stride,
-              descriptor_index,
-              find_q_l3(s_order),
-              descriptors);
-        }
-      }
-      if (l_max_3body >= 4) {
-        const int descriptor_index =
-            radial_dim + 3 * angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom,
-              atom_stride,
-              descriptor_index,
-              find_q_l4(s_order),
-              descriptors);
-        }
-      }
-      if constexpr (MaxL >= 5) {
-        write_descriptor_value(
-            atom,
-            atom_stride,
-            radial_dim + 4 * angular_order_count + n,
-            angular_harmonics::invariant<5>(s_order),
-            descriptors);
-      }
-      if constexpr (MaxL >= 6) {
-        write_descriptor_value(
-            atom,
-            atom_stride,
-            radial_dim + 5 * angular_order_count + n,
-            angular_harmonics::invariant<6>(s_order),
-            descriptors);
-      }
-      if constexpr (MaxL >= 7) {
-        write_descriptor_value(
-            atom,
-            atom_stride,
-            radial_dim + 6 * angular_order_count + n,
-            angular_harmonics::invariant<7>(s_order),
-            descriptors);
-      }
-      if constexpr (MaxL >= 8) {
-        write_descriptor_value(
-            atom,
-            atom_stride,
-            radial_dim + 7 * angular_order_count + n,
-            angular_harmonics::invariant<8>(s_order),
-            descriptors);
-      }
-      int channel = l_max_3body;
-      if (has_q_222) {
-        const int descriptor_index =
-            radial_dim + channel * angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom,
-              atom_stride,
-              descriptor_index,
-              find_q_222(s_order),
-              descriptors);
-        }
-        ++channel;
-      }
-      if (has_q_1111) {
-        const int descriptor_index =
-            radial_dim + channel * angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom,
-              atom_stride,
-              descriptor_index,
-              find_q_1111(s_order),
-              descriptors);
-        }
-        ++channel;
-      }
-      if (has_q_112) {
-        const int descriptor_index =
-            radial_dim + channel * angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom,
-              atom_stride,
-              descriptor_index,
-              find_q_112(s_order),
-              descriptors);
-        }
-        ++channel;
-      }
-      if (has_q_123) {
-        const int descriptor_index =
-            radial_dim + channel * angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom,
-              atom_stride,
-              descriptor_index,
-              find_q_123(s_order),
-              descriptors);
-        }
-        ++channel;
-      }
-      if (has_q_233) {
-        const int descriptor_index =
-            radial_dim + channel * angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom,
-              atom_stride,
-              descriptor_index,
-              find_q_233(s_order),
-              descriptors);
-        }
-        ++channel;
-      }
-      if (has_q_134) {
-        const int descriptor_index =
-            radial_dim + channel * angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom,
-              atom_stride,
-              descriptor_index,
-              find_q_134(s_order),
-              descriptors);
-        }
-      }
+      write_angular_channels<MaxL>(
+          body, s_order, descriptors + atom + atom_stride * (radial_dim + n),
+          atom_stride * angular_order_count);
     }
   }
 }
@@ -613,20 +447,13 @@ template <bool Batched, bool HasAngular, int MaxL, int Lanes>
 __global__ void build_descriptor_core_from_positions(
     int atom_count,
     int atom_stride,
-    int descriptor_dim,
     int num_types,
     int num_type_pairs,
     int n_max_radial,
     int basis_size_radial,
     int n_max_angular,
     int basis_size_angular,
-    int l_max_3body,
-    int has_q_222,
-    int has_q_1111,
-    int has_q_112,
-    int has_q_123,
-    int has_q_233,
-    int has_q_134,
+    BodyChannelConfig body,
     int abc_count,
     const float* __restrict__ cutoff_radial_pair,
     const float* __restrict__ cutoff_angular_pair,
@@ -672,20 +499,13 @@ __global__ void build_descriptor_core_from_positions(
   build_structural_descriptor_core<HasAngular, MaxL, Lanes>(
       atom,
       atom_stride,
-      descriptor_dim,
       num_types,
       num_type_pairs,
       n_max_radial,
       basis_size_radial,
       n_max_angular,
       basis_size_angular,
-      l_max_3body,
-      has_q_222,
-      has_q_1111,
-      has_q_112,
-      has_q_123,
-      has_q_233,
-      has_q_134,
+      body,
       abc_count,
       cutoff_radial_pair,
       cutoff_angular_pair,
@@ -709,7 +529,6 @@ constexpr int kSubwarpWarpsPerBlock = 2;
 constexpr int kSubwarpBlockSize = kSubwarpWarpsPerBlock * 32;
 constexpr int kSubwarpAtomsPerBlock =
     kSubwarpWarpsPerBlock * kSubwarpAtomsPerWarp;
-constexpr int kSubwarpOrderTile = 5;
 
 __device__ __forceinline__ void eval_harmonics_lane4(
     int edge_lane,
@@ -755,24 +574,17 @@ __device__ __forceinline__ void eval_harmonics_lane4(
   }
 }
 
-template <bool HasAngular, bool Fixed>
+template <bool HasAngular, class Tile>
 __global__ void build_descriptor_core_subwarp(
     int atom_count,
     int atom_stride,
-    int descriptor_dim,
     int num_types,
     int num_type_pairs,
-    int n_max_radial_arg,
-    int basis_size_radial_arg,
-    int n_max_angular_arg,
-    int basis_size_angular_arg,
-    int l_max_3body,
-    int has_q_222,
-    int has_q_1111,
-    int has_q_112,
-    int has_q_123,
-    int has_q_233,
-    int has_q_134,
+    int n_max_radial,
+    int basis_size_radial,
+    int n_max_angular,
+    int basis_size_angular,
+    BodyChannelConfig body,
     int abc_count,
     const float* __restrict__ cutoff_radial_pair,
     const float* __restrict__ cutoff_angular_pair,
@@ -790,9 +602,9 @@ __global__ void build_descriptor_core_subwarp(
     const float* __restrict__ descriptor_coefficients,
     float* __restrict__ sum_fxyz,
     float* __restrict__ descriptors) {
-  constexpr int kNRadCap = Fixed ? 5 : structure::radial_orders;
-  constexpr int kBasisRadCap = Fixed ? 9 : structure::radial_basis;
-  constexpr int kOrderTile = Fixed ? kNRadCap : kSubwarpOrderTile;
+  constexpr int kNRadCap = Tile::orders;
+  constexpr int kBasisRadCap = Tile::basis;
+  constexpr int kOrderTile = 5;
 
   __shared__ float s_atom[kSubwarpAtomsPerBlock][kOrderTile][24];
 
@@ -810,9 +622,8 @@ __global__ void build_descriptor_core_subwarp(
     return;
   }
 
-  const int n_rad_count = Fixed ? kNRadCap : (n_max_radial_arg + 1);
-  const int radial_basis_size =
-      Fixed ? kBasisRadCap : (basis_size_radial_arg + 1);
+  const int n_rad_count = n_max_radial + 1;
+  const int radial_basis_size = basis_size_radial + 1;
   const int radial_basis_count = n_rad_count * radial_basis_size;
   const double xi = positions_soa3[atom];
   const double yi = positions_soa3[atom_stride + atom];
@@ -912,17 +723,15 @@ __global__ void build_descriptor_core_subwarp(
   }
 
   const int radial_dim = n_rad_count;
-  const int angular_order_count =
-      Fixed ? kOrderTile : (n_max_angular_arg + 1);
-  const int angular_basis_size =
-      Fixed ? kBasisRadCap : (basis_size_angular_arg + 1);
+  const int angular_order_count = n_max_angular + 1;
+  const int angular_basis_size = basis_size_angular + 1;
   const int angular_coefficient_offset = num_type_pairs * radial_basis_count;
   const int angular_basis_count = angular_order_count * angular_basis_size;
   const int angular_count = nn_angular[atom];
 
   for (int n_base = 0; n_base < angular_order_count; n_base += kOrderTile) {
     const int active_orders =
-        Fixed ? kOrderTile : min(kOrderTile, angular_order_count - n_base);
+        min(kOrderTile, angular_order_count - n_base);
     float s_loc[kOrderTile][6] = {};
     // All eight centers share the shuffle mask. Missing edges keep gn at zero.
     for (int slot_base = 0;
@@ -1044,85 +853,9 @@ __global__ void build_descriptor_core_subwarp(
     for (int tile = edge_lane; tile < active_orders; tile += kSubwarpEdges) {
       const int n = n_base + tile;
       const float* s_order = s_atom[atom_in_block][tile];
-      if (l_max_3body >= 1) {
-        write_descriptor_value(
-            atom, atom_stride, radial_dim + n, find_q_l1(s_order), descriptors);
-      }
-      if (l_max_3body >= 2) {
-        const int descriptor_index = radial_dim + angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom, atom_stride, descriptor_index, find_q_l2(s_order), descriptors);
-        }
-      }
-      if (l_max_3body >= 3) {
-        const int descriptor_index = radial_dim + 2 * angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom, atom_stride, descriptor_index, find_q_l3(s_order), descriptors);
-        }
-      }
-      if (l_max_3body >= 4) {
-        const int descriptor_index = radial_dim + 3 * angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom, atom_stride, descriptor_index, find_q_l4(s_order), descriptors);
-        }
-      }
-      int channel = l_max_3body;
-      if (has_q_222) {
-        const int descriptor_index =
-            radial_dim + channel * angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom, atom_stride, descriptor_index, find_q_222(s_order), descriptors);
-        }
-        ++channel;
-      }
-      if (has_q_1111) {
-        const int descriptor_index =
-            radial_dim + channel * angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom, atom_stride, descriptor_index, find_q_1111(s_order), descriptors);
-        }
-        ++channel;
-      }
-      if (has_q_112) {
-        const int descriptor_index =
-            radial_dim + channel * angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom, atom_stride, descriptor_index, find_q_112(s_order), descriptors);
-        }
-        ++channel;
-      }
-      if (has_q_123) {
-        const int descriptor_index =
-            radial_dim + channel * angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom, atom_stride, descriptor_index, find_q_123(s_order), descriptors);
-        }
-        ++channel;
-      }
-      if (has_q_233) {
-        const int descriptor_index =
-            radial_dim + channel * angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom, atom_stride, descriptor_index, find_q_233(s_order), descriptors);
-        }
-        ++channel;
-      }
-      if (has_q_134) {
-        const int descriptor_index =
-            radial_dim + channel * angular_order_count + n;
-        if (descriptor_index < descriptor_dim) {
-          write_descriptor_value(
-              atom, atom_stride, descriptor_index, find_q_134(s_order), descriptors);
-        }
-      }
+      write_angular_channels<4>(
+          body, s_order, descriptors + atom + atom_stride * (radial_dim + n),
+          atom_stride * angular_order_count);
     }
     __syncwarp(warp_mask);
   }
@@ -1148,7 +881,11 @@ void build_descriptor_core_from_positions_on_device(
   require(protocol.cutoff_radial > 0.0, "radial cutoff must be positive");
   require(protocol.neighbor_capacity_radial > 0,
           "radial neighbor capacity must be positive");
-  const bool has_angular = protocol.body_channels.channel_count() > 0;
+  const int channels = protocol.body_channels.channel_count();
+  const bool has_angular = channels > 0;
+  require(protocol.descriptor_dim >= protocol.n_max_radial + 1 +
+              (protocol.n_max_angular + 1) * channels,
+          "descriptor dimension is smaller than its structural channels");
   if (has_angular) {
     require(protocol.n_max_angular >= 0, "n_max_angular must be non-negative");
     require(protocol.basis_size_angular >= 0,
@@ -1208,31 +945,23 @@ void build_descriptor_core_from_positions_on_device(
   require(workspace_view.descriptors != nullptr,
           "workspace missing descriptor cache");
 
-  const auto path = structure::descriptor_path(
-      protocol, atom_count, topology == DescriptorCoreTopology::batched_multi_box);
-  if (path != structure::RadialPath::scalar) {
+  const bool batched = topology == DescriptorCoreTopology::batched_multi_box;
+  if (structure::use_subwarp_descriptor(protocol, atom_count, batched)) {
     const int subwarp_blocks =
         (atom_count + kSubwarpAtomsPerBlock - 1) / kSubwarpAtomsPerBlock;
-    const auto launch_subwarp = [&](auto angular_tag, auto fixed_tag) {
+    const auto launch_subwarp = [&](auto angular_tag, auto tile) {
       constexpr bool kHasAng = decltype(angular_tag)::value;
-      build_descriptor_core_subwarp<kHasAng, decltype(fixed_tag)::value>
+      build_descriptor_core_subwarp<kHasAng, decltype(tile)>
           <<<subwarp_blocks, kSubwarpBlockSize, 0, stream>>>(
           atom_count,
           static_cast<int>(workspace_view.atom_capacity),
-          protocol.descriptor_dim,
           protocol.num_types,
           protocol.num_types * protocol.num_types,
           protocol.n_max_radial,
           protocol.basis_size_radial,
           protocol.n_max_angular,
           protocol.basis_size_angular,
-          protocol.body_channels.l_max_3body,
-          kHasAng && protocol.body_channels.has_q_222 ? 1 : 0,
-          kHasAng && protocol.body_channels.has_q_1111 ? 1 : 0,
-          kHasAng && protocol.body_channels.has_q_112 ? 1 : 0,
-          kHasAng && protocol.body_channels.has_q_123 ? 1 : 0,
-          kHasAng && protocol.body_channels.has_q_233 ? 1 : 0,
-          kHasAng && protocol.body_channels.has_q_134 ? 1 : 0,
+          protocol.body_channels,
           kHasAng ? protocol.body_channels.abc_count() : 0,
           model_view.cutoff_radial_pair,
           model_view.cutoff_angular_pair,
@@ -1251,12 +980,12 @@ void build_descriptor_core_from_positions_on_device(
           workspace_view.sum_fxyz,
           workspace_view.descriptors);
     };
-    if (!has_angular) {
-      launch_subwarp(std::false_type{}, std::false_type{});
-    } else if (path == structure::RadialPath::fixed_4_8) {
-      launch_subwarp(std::true_type{}, std::true_type{});
+    if (has_angular) {
+      structure::dispatch_radial(protocol, [&](auto tile) {
+        launch_subwarp(std::true_type{}, tile);
+      });
     } else {
-      launch_subwarp(std::true_type{}, std::false_type{});
+      launch_subwarp(std::false_type{}, structure::FullTile{});
     }
     check_cuda(cudaGetLastError(),
                "build descriptor core subwarp kernel launch failed");
@@ -1278,20 +1007,13 @@ void build_descriptor_core_from_positions_on_device(
           <<<grid, threads, 0, stream>>>(
           atom_count,
           static_cast<int>(workspace_view.atom_capacity),
-          protocol.descriptor_dim,
           protocol.num_types,
           protocol.num_types * protocol.num_types,
           protocol.n_max_radial,
           protocol.basis_size_radial,
           protocol.n_max_angular,
           protocol.basis_size_angular,
-          protocol.body_channels.l_max_3body,
-          protocol.body_channels.has_q_222 ? 1 : 0,
-          protocol.body_channels.has_q_1111 ? 1 : 0,
-          protocol.body_channels.has_q_112 ? 1 : 0,
-          protocol.body_channels.has_q_123 ? 1 : 0,
-          protocol.body_channels.has_q_233 ? 1 : 0,
-          protocol.body_channels.has_q_134 ? 1 : 0,
+          protocol.body_channels,
           protocol.body_channels.abc_count(),
           model_view.cutoff_radial_pair,
           model_view.cutoff_angular_pair,
@@ -1355,7 +1077,7 @@ void build_descriptor_core_from_positions_on_device(
           launch(batched_tag, std::true_type{}, std::integral_constant<int, 4>{}, single);
       }
     };
-    if (topology == DescriptorCoreTopology::batched_multi_box) {
+    if (batched) {
       launch_for_topology(std::true_type{});
     } else {
       launch_for_topology(std::false_type{});

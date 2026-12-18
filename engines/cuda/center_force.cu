@@ -3,6 +3,7 @@
 
 #include "angular_moments.cuh"
 #include "angular_pull.cuh"
+#include "device_operations.hpp"
 #include "force_pipeline.hpp"
 #include "structure_dispatch.hpp"
 
@@ -15,6 +16,22 @@ __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
   for (int d = 16; d; d >>= 1) x += __shfl_down_sync(0xffffffffu, x, d);
   return x;
+}
+
+__device__ __forceinline__ void scatter_neighbor(
+    const DeviceWorkspaceView& workspace, int neighbor, const float* delta,
+    const float* force) {
+  const int stride = workspace.atom_capacity;
+#pragma unroll
+  for (int v = 0; v < 3; ++v) {
+    atomicAdd(workspace.force_soa3 + v * stride + neighbor, -double(force[v]));
+  }
+  // Total virial belongs to the center. Per-atom stress belongs to the neighbor.
+  if (workspace.per_atom_virial_float_soa9) {
+    atomic_add_per_atom_virial_float(
+        stride, neighbor, delta[0], delta[1], delta[2], force[0], force[1], force[2],
+        workspace.per_atom_virial_float_soa9);
+  }
 }
 
 // One block owns a center. Each lane keeps its edge derivatives across the network.
@@ -104,45 +121,7 @@ __global__ void center_pipeline(DeviceModelView model, DeviceWorkspaceView works
   }
   __syncthreads();
   if (lane < Orders) {
-    int c = Radial + lane;
-    const float* s = sums[lane];
-    q[c] = find_q_l1(s);
-    c += Orders;
-    if (body.l_max_3body >= 2) {
-      q[c] = find_q_l2(s);
-      c += Orders;
-    }
-    if (body.l_max_3body >= 3) {
-      q[c] = find_q_l3(s);
-      c += Orders;
-    }
-    if (body.l_max_3body >= 4) {
-      q[c] = find_q_l4(s);
-      c += Orders;
-    }
-    if (body.has_q_222) {
-      q[c] = find_q_222(s);
-      c += Orders;
-    }
-    if (body.has_q_1111) {
-      q[c] = find_q_1111(s);
-      c += Orders;
-    }
-    if (body.has_q_112) {
-      q[c] = find_q_112(s);
-      c += Orders;
-    }
-    if (body.has_q_123) {
-      q[c] = find_q_123(s);
-      c += Orders;
-    }
-    if (body.has_q_233) {
-      q[c] = find_q_233(s);
-      c += Orders;
-    }
-    if (body.has_q_134) {
-      q[c] = find_q_134(s);
-    }
+    write_angular_channels<4>(body, sums[lane], q + Radial + lane, Orders);
   }
   __syncthreads();
 
@@ -182,9 +161,7 @@ __global__ void center_pipeline(DeviceModelView model, DeviceWorkspaceView works
     for (int c = 0; c < 10; ++c)
       if (Radial + lane + c * Orders < dim)
         f[c] = fp[Radial + lane + c * Orders];
-    build_angular_pull(body.l_max_3body, body.has_q_222, body.has_q_1111, body.has_q_112,
-                       body.has_q_123, body.has_q_233, body.has_q_134, sums[lane], f,
-                       pulls[lane]);
+    build_angular_pull(body, sums[lane], f, pulls[lane]);
   }
   __syncthreads();
 
@@ -197,8 +174,8 @@ __global__ void center_pipeline(DeviceModelView model, DeviceWorkspaceView works
 #pragma unroll
     for (int v = 0; v < 3; v++) {
       fr[v] = xr[v] * (scale * radial_scale);
-      atomicAdd(workspace.force_soa3 + v * stride + radial_neighbor, -double(fr[v]));
     }
+    scatter_neighbor(workspace, radial_neighbor, xr, fr);
   }
   if (slot < angular_neighbors) {
     float radial = 0, grad[3] = {};
@@ -217,8 +194,8 @@ __global__ void center_pipeline(DeviceModelView model, DeviceWorkspaceView works
 #pragma unroll
     for (int v = 0; v < 3; v++) {
       fa[v] = radial * inv_cutoff * u[v] + (grad[v] - u[v] * proj) * inv_r;
-      atomicAdd(workspace.force_soa3 + v * stride + angular_neighbor, -double(fa[v]));
     }
+    scatter_neighbor(workspace, angular_neighbor, xa, fa);
   }
 
   // Force, then the internal nine-component virial.
@@ -255,12 +232,16 @@ void compute_center_forces(const ModelProtocol& p, const ForceEvaluationRequest&
   if (!model.ann_type_major_qscaled ||
       model.ann_type_major_qscaled_count < p.ann_parameter_count + forward_size)
     throw std::runtime_error("missing transposed ANN input weights");
+  auto view = workspace;
+  if (request.virial != VirialOutputMode::per_atom_n2) {
+    view.per_atom_virial_float_soa9 = nullptr;
+  }
   structure::dispatch_orders(p.n_max_radial, [&](auto radial) {
     structure::dispatch_orders(p.n_max_angular, [&](auto count) {
       if constexpr (decltype(count)::value >= structure::min_center_orders)
         center_pipeline<decltype(count)::value, decltype(radial)::value>
             <<<request.indexed_center_count, structure::center_threads, 0, stream>>>(
-                model, workspace, model.ann_type_major_qscaled + p.ann_parameter_count,
+                model, view, model.ann_type_major_qscaled + p.ann_parameter_count,
                 request.indexed_centers, p.num_types, p.basis_size_radial + 1,
                 p.basis_size_angular + 1, p.descriptor_dim, p.hidden_neurons, p.version,
                 p.body_channels);

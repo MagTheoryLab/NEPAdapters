@@ -288,13 +288,8 @@ __global__ void accumulate_angular_forces_pull_tile(
     int num_types,
     int n_max_radial,
     int basis_size_angular,
-    int l_max_3body,
-    int has_q_222,
-    int has_q_1111,
-    int has_q_112,
-    int has_q_123,
-    int has_q_233,
-    int has_q_134,
+    BodyChannelConfig body,
+    int channel_count,
     int abc_count,
     const float* __restrict__ cutoff_angular_pair,
     const int* __restrict__ types,
@@ -360,8 +355,6 @@ __global__ void accumulate_angular_forces_pull_tile(
       ? tile_atoms[atom_in_tile]
       : (valid_atom ? grouped_atom : atom_count - 1);
   const int radial_dim = n_max_radial + 1;
-  const int channel_count = l_max_3body + has_q_222 + has_q_1111 +
-      has_q_112 + has_q_123 + has_q_233 + has_q_134;
 
   __shared__ float tile_sum[AtomsPerWarp * kSumPerAtom];
   __shared__ float tile_fp[AtomsPerWarp * kFpPerAtom];
@@ -409,13 +402,7 @@ __global__ void accumulate_angular_forces_pull_tile(
 
   for (int n = edge_lane; n < NCount; n += EdgesPerAtomBatch) {
     build_angular_pull(
-        l_max_3body,
-        has_q_222,
-        has_q_1111,
-        has_q_112,
-        has_q_123,
-        has_q_233,
-        has_q_134,
+        body,
         tile_sum + (atom_in_tile * NCount + n) * kCoupledComponents,
         tile_fp + atom_in_tile * kFpPerAtom + n * kMaxFpChannels,
         tile_pull + (atom_in_tile * NCount + n) * kCoupledComponents);
@@ -582,19 +569,19 @@ __global__ void accumulate_angular_forces_pull_tile(
           }
         }
       }
-      if (l_max_3body >= 5) {
+      if (body.l_max_3body >= 5) {
         accumulate_extended_order<5, EdgesPerAtomBatch>(
             owned_pull, gn, gnp, unit, radial_sum, grad_sum);
       }
-      if (l_max_3body >= 6) {
+      if (body.l_max_3body >= 6) {
         accumulate_extended_order<6, EdgesPerAtomBatch>(
             owned_pull, gn, gnp, unit, radial_sum, grad_sum);
       }
-      if (l_max_3body >= 7) {
+      if (body.l_max_3body >= 7) {
         accumulate_extended_order<7, EdgesPerAtomBatch>(
             owned_pull, gn, gnp, unit, radial_sum, grad_sum);
       }
-      if (l_max_3body >= 8) {
+      if (body.l_max_3body >= 8) {
         accumulate_extended_order<8, EdgesPerAtomBatch>(
             owned_pull, gn, gnp, unit, radial_sum, grad_sum);
       }
@@ -724,13 +711,8 @@ void launch_angular_pull_tile(
           protocol.num_types,
           protocol.n_max_radial,
           protocol.basis_size_angular,
-          protocol.body_channels.l_max_3body,
-          protocol.body_channels.has_q_222 ? 1 : 0,
-          protocol.body_channels.has_q_1111 ? 1 : 0,
-          protocol.body_channels.has_q_112 ? 1 : 0,
-          protocol.body_channels.has_q_123 ? 1 : 0,
-          protocol.body_channels.has_q_233 ? 1 : 0,
-          protocol.body_channels.has_q_134 ? 1 : 0,
+          protocol.body_channels,
+          protocol.body_channels.channel_count(),
           protocol.body_channels.abc_count(),
           model_view.cutoff_angular_pair,
           view.types,
@@ -753,41 +735,6 @@ void launch_angular_pull_tile(
           view.force_soa3,
           view.virial_soa9,
           virial_to_neighbor ? 1 : 0);
-}
-
-template <bool AccumulateVirial, bool FloatVirialSink, bool ExtendedAngular>
-void dispatch_angular_pull_tile_shape(
-    const ModelProtocol& protocol,
-    int atom_count,
-    const DeviceModelView& model_view,
-    const DeviceWorkspaceView& view,
-    bool virial_to_neighbor,
-    cudaStream_t stream) {
-  structure::dispatch_orders(protocol.n_max_angular, [&](auto count) {
-    constexpr int orders = decltype(count)::value;
-    launch_angular_pull_tile<AccumulateVirial, FloatVirialSink, orders,
-                             structure::angular_force_lanes(orders), ExtendedAngular>(
-        protocol, atom_count, model_view, view, virial_to_neighbor, stream);
-  });
-}
-
-template <bool AccumulateVirial, bool FloatVirialSink>
-void dispatch_angular_pull_tile(
-    const ModelProtocol& protocol,
-    int atom_count,
-    const DeviceModelView& model_view,
-    const DeviceWorkspaceView& view,
-    bool virial_to_neighbor,
-    cudaStream_t stream = nullptr) {
-  if (!structure::extended(protocol)) {
-    dispatch_angular_pull_tile_shape<
-        AccumulateVirial, FloatVirialSink, false>(
-        protocol, atom_count, model_view, view, virial_to_neighbor, stream);
-    return;
-  }
-  dispatch_angular_pull_tile_shape<
-      AccumulateVirial, FloatVirialSink, true>(
-      protocol, atom_count, model_view, view, virial_to_neighbor, stream);
 }
 
 void validate_angular_force_inputs(
@@ -878,28 +825,30 @@ void accumulate_l2_angular_forces_on_device(
   const DeviceWorkspaceView view = workspace.view();
   validate_angular_force_inputs(protocol, atom_count, model_view, view);
 
-  if (atom_count > 0) {
-    switch (virial_target) {
-      case VirialTarget::none:
-        dispatch_angular_pull_tile<false, false>(
-            protocol, atom_count, model_view, view, false, stream);
-        break;
-      case VirialTarget::center_atom:
-        dispatch_angular_pull_tile<true, false>(
-            protocol, atom_count, model_view, view, false, stream);
-        break;
-      case VirialTarget::neighbor_atom:
-        dispatch_angular_pull_tile<true, false>(
-            protocol, atom_count, model_view, view, true, stream);
-        break;
-      case VirialTarget::center_and_neighbor_float_sink:
-        require(view.per_atom_virial_float_soa9 != nullptr,
-                "workspace missing per-atom virial sink");
-        dispatch_angular_pull_tile<true, true>(
-            protocol, atom_count, model_view, view, false, stream);
-        break;
-    }
+  if (atom_count == 0) return;
+  if (virial_target == VirialTarget::center_and_neighbor_float_sink) {
+    require(view.per_atom_virial_float_soa9 != nullptr,
+            "workspace missing per-atom virial sink");
   }
+  dispatch_virial_target(virial_target, [&](auto target) {
+    constexpr auto output = decltype(target)::value;
+    constexpr bool sink = output == VirialTarget::center_and_neighbor_float_sink;
+    structure::dispatch_orders(protocol.n_max_angular, [&](auto count) {
+      constexpr int orders = decltype(count)::value;
+      constexpr int lanes = structure::angular_force_lanes(orders);
+      const auto launch = [&](auto extended) {
+        launch_angular_pull_tile<accumulates_virial(output), sink, orders, lanes,
+                                 decltype(extended)::value>(
+            protocol, atom_count, model_view, view, output == VirialTarget::neighbor_atom,
+            stream);
+      };
+      if (structure::extended(protocol)) {
+        launch(std::true_type{});
+      } else {
+        launch(std::false_type{});
+      }
+    });
+  });
   check_cuda(
       cudaGetLastError(), "accumulate angular forces kernel launch failed");
 }
@@ -914,20 +863,8 @@ void accumulate_l2_angular_forces_batched(
       virial_target == VirialTarget::center_atom ||
           virial_target == VirialTarget::neighbor_atom,
       "batched angular forces require an FP64 virial target");
-  const DeviceModelView model_view = model.view();
-  const DeviceWorkspaceView view = workspace.view();
-  validate_angular_force_inputs(protocol, atom_count, model_view, view);
-
-  if (atom_count > 0) {
-    dispatch_angular_pull_tile<true, false>(
-        protocol,
-        atom_count,
-        model_view,
-        view,
-        virial_target == VirialTarget::neighbor_atom);
-  }
-  check_cuda(cudaGetLastError(),
-             "accumulate batched angular forces kernel launch failed");
+  accumulate_l2_angular_forces_on_device(
+      protocol, atom_count, model, workspace, virial_target);
   check_cuda(
       cudaDeviceSynchronize(),
       "accumulate batched angular forces kernel failed");
