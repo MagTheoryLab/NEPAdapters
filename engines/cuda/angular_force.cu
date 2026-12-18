@@ -830,22 +830,23 @@ void accumulate_l2_angular_forces_on_device(
     require(view.per_atom_virial_float_soa9 != nullptr,
             "workspace missing per-atom virial sink");
   }
-  dispatch_virial_target(virial_target, [&](auto target) {
+  // MSVC needs the template constants from type tags, not captured lambda locals.
+  const auto launch = [&](auto target, auto count, auto extended) {
     constexpr auto output = decltype(target)::value;
     constexpr bool sink = output == VirialTarget::center_and_neighbor_float_sink;
+    constexpr int orders = decltype(count)::value;
+    constexpr int lanes = structure::angular_force_lanes(orders);
+    launch_angular_pull_tile<accumulates_virial(output), sink, orders, lanes,
+                             decltype(extended)::value>(
+        protocol, atom_count, model_view, view, output == VirialTarget::neighbor_atom,
+        stream);
+  };
+  dispatch_virial_target(virial_target, [&](auto target) {
     structure::dispatch_orders(protocol.n_max_angular, [&](auto count) {
-      constexpr int orders = decltype(count)::value;
-      constexpr int lanes = structure::angular_force_lanes(orders);
-      const auto launch = [&](auto extended) {
-        launch_angular_pull_tile<accumulates_virial(output), sink, orders, lanes,
-                                 decltype(extended)::value>(
-            protocol, atom_count, model_view, view, output == VirialTarget::neighbor_atom,
-            stream);
-      };
       if (structure::extended(protocol)) {
-        launch(std::true_type{});
+        launch(target, count, std::true_type{});
       } else {
-        launch(std::false_type{});
+        launch(target, count, std::false_type{});
       }
     });
   });
