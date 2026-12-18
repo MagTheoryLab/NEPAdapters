@@ -1,6 +1,7 @@
 #include "force_pipeline.hpp"
 
 #include "device_operations.hpp"
+#include "structure_dispatch.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -97,6 +98,23 @@ void execute_force_pipeline(
   ForcePipelineTimings& measured =
       timings == nullptr ? ignored_timings : *timings;
   PhaseTimer timer(timings != nullptr, stream);
+
+  const int radial_bound = request.radial_row_bound < 0
+      ? protocol.neighbor_capacity_radial : request.radial_row_bound;
+  const int angular_bound = request.angular_row_bound < 0
+      ? protocol.neighbor_capacity_angular : request.angular_row_bound;
+  if (request.topology == ForceNeighborTopology::external_full &&
+      request.indexed_centers && request.indexed_center_count > 0 &&
+      !requests_per_atom_virial(request) && structure::supports_center_force(protocol) &&
+      radial_bound <= structure::center_threads && angular_bound <= structure::angular_slots) {
+    // Another step can request per-atom stress and reuse this schedule.
+    if (request.rebuild_type_schedule && protocol.num_types > 1) {
+      build_atom_type_schedule_on_device(protocol, atom_count, workspace, stream);
+    }
+    compute_center_forces(protocol, request, model.view(), workspace.view(), stream);
+    timer.split(measured.center_force_ms);
+    return;
+  }
 
   const DescriptorCoreTopology descriptor_topology =
       request.topology == ForceNeighborTopology::batched_multi_box

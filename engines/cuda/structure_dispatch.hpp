@@ -34,6 +34,21 @@ inline RadialPath descriptor_path(const ModelProtocol& p, int centers, bool batc
   return path;
 }
 
+inline constexpr int min_center_orders = 7;
+inline constexpr int center_threads = 128;
+inline constexpr int angular_slots = 64;
+
+inline bool supports_center_force(const ModelProtocol& p) {
+  return !p.spin_mode && !p.charge_mode && !p.has_zbl && !p.hidden_neurons2 &&
+      // Narrow layers leave most of the block idle during the network pass.
+      p.hidden_neurons >= center_threads / 2 && p.hidden_neurons <= center_threads &&
+      p.descriptor_dim <= center_threads &&
+      p.body_channels.l_max_3body > 0 && !extended(p) &&
+      // Below seven angular orders, splitting work across centers is faster.
+      p.n_max_angular + 1 >= min_center_orders &&
+      p.n_max_radial < radial_orders && p.n_max_angular < radial_orders;
+}
+
 constexpr int angular_force_lanes(int orders) {
   return orders <= 2 ? 4 : orders <= 6 ? 8 : 16;
 }
@@ -50,7 +65,7 @@ void dispatch_orders(int n_max, Launch launch) {
     case 6: return launch(std::integral_constant<int, 7>{});
     case 7: return launch(std::integral_constant<int, 8>{});
     case 8: return launch(std::integral_constant<int, 9>{});
-    default: throw std::invalid_argument("angular order outside 0..8");
+    default: throw std::invalid_argument("descriptor order outside 0..8");
   }
 }
 

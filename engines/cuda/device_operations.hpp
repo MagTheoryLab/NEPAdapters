@@ -274,7 +274,12 @@ struct LammpsDeviceNeighborCache {
       cudaStream_t stream = nullptr);
 };
 
-void stage_lammps_device_neighbors_on_device(
+struct NeighborRowBounds {
+  int radial;
+  int angular;
+};
+
+NeighborRowBounds stage_lammps_device_neighbors_on_device(
     const NepaLammpsDeviceNeighborInput& input,
     const ModelProtocol& protocol,
     DeviceWorkspace& workspace,

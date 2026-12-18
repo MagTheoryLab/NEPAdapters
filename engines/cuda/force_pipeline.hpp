@@ -31,6 +31,8 @@ struct ForceEvaluationRequest {
   // LAMMPS supplies an ilist of centers in device memory.
   const int* indexed_centers = nullptr;
   int indexed_center_count = 0;
+  int radial_row_bound = -1;
+  int angular_row_bound = -1;
 };
 
 constexpr bool requests_per_atom_virial(
@@ -39,6 +41,7 @@ constexpr bool requests_per_atom_virial(
 }
 
 struct ForcePipelineTimings {
+  float center_force_ms = 0.0f;
   float descriptor_ann_ms = 0.0f;
   float radial_force_ms = 0.0f;
   float angular_force_ms = 0.0f;
@@ -49,6 +52,13 @@ struct ForcePipelineTimings {
   float spin_density_edge_ms = 0.0f;
   float spin_chiral_ms = 0.0f;
 };
+
+void compute_center_forces(
+    const ModelProtocol& protocol,
+    const ForceEvaluationRequest& request,
+    const DeviceModelView& model,
+    const DeviceWorkspaceView& workspace,
+    cudaStream_t stream);
 
 // Runs the complete CUDA force dataflow for the model encoded by protocol.
 // Callers specify topology and observable outputs; model-family dispatch,

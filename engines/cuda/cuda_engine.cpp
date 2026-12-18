@@ -221,6 +221,7 @@ class LammpsDevicePairProfiler {
   void print(
       float stage_ms,
       float clear_ms,
+      float center_force_ms,
       float descriptor_ann_ms,
       float radial_force_ms,
       float angular_force_ms,
@@ -235,13 +236,13 @@ class LammpsDevicePairProfiler {
       return;
     }
     const float total_ms =
-        stage_ms + clear_ms + descriptor_ann_ms + radial_force_ms +
+        stage_ms + clear_ms + center_force_ms + descriptor_ann_ms + radial_force_ms +
         angular_force_ms + zbl_force_ms + spin_onsite_ms + spin_density_ms +
         spin_chiral_ms + output_ms;
     std::fprintf(
         stderr,
         "NEPA_PAIR_PROFILE sample=%d nlocal=%d rebuild=%d "
-        "stage_ms=%.3f clear_ms=%.3f descriptor_ann_ms=%.3f "
+        "stage_ms=%.3f clear_ms=%.3f center_force_ms=%.3f descriptor_ann_ms=%.3f "
         "radial_force_ms=%.3f angular_force_ms=%.3f zbl_force_ms=%.3f "
         "spin_onsite_ms=%.3f spin_density_ms=%.3f "
         "spin_density_pull_ms=%.3f spin_density_edge_ms=%.3f "
@@ -252,6 +253,7 @@ class LammpsDevicePairProfiler {
         rebuild_workspace_ ? 1 : 0,
         stage_ms,
         clear_ms,
+        center_force_ms,
         descriptor_ann_ms,
         radial_force_ms,
         angular_force_ms,
@@ -318,7 +320,7 @@ class LammpsHostPairProfiler {
       return;
     }
     const float nested_pipeline_ms =
-        pipeline.descriptor_ann_ms + pipeline.radial_force_ms +
+        pipeline.center_force_ms + pipeline.descriptor_ann_ms + pipeline.radial_force_ms +
         pipeline.angular_force_ms + pipeline.zbl_force_ms +
         pipeline.spin_onsite_ms + pipeline.spin_density_ms +
         pipeline.spin_chiral_ms;
@@ -329,7 +331,7 @@ class LammpsHostPairProfiler {
         stderr,
         "NEPA_HOST_PAIR_PROFILE sample=%d nlocal=%d "
         "workspace_wall_ms=%.3f neighbor_stage_wall_ms=%.3f "
-        "clear_wall_ms=%.3f pipeline_wall_ms=%.3f "
+        "clear_wall_ms=%.3f pipeline_wall_ms=%.3f center_force_ms=%.3f "
         "descriptor_ann_ms=%.3f radial_force_ms=%.3f angular_force_ms=%.3f "
         "zbl_force_ms=%.3f spin_onsite_ms=%.3f spin_density_ms=%.3f "
         "spin_density_pull_ms=%.3f spin_density_edge_ms=%.3f "
@@ -341,6 +343,7 @@ class LammpsHostPairProfiler {
         neighbor_stage_wall_ms,
         clear_wall_ms,
         pipeline_wall_ms,
+        pipeline.center_force_ms,
         pipeline.descriptor_ann_ms,
         pipeline.radial_force_ms,
         pipeline.angular_force_ms,
@@ -1692,12 +1695,13 @@ class CudaModel : public nep_adapters::Model {
           }
         }
       } done_guard{lammps_device_done_event_, stream, &has_lammps_device_work_, true};
+      nep_adapters::cuda_backend::NeighborRowBounds row_bounds{};
       for (;;) {
         auto& workspace = lammps_device_workspace(
             external_protocol, atom_capacity, active_atom_capacity,
             needs_per_atom_virial_sink, needs_spin_transfer);
         try {
-          nep_adapters::cuda_backend::stage_lammps_device_neighbors_on_device(
+          row_bounds = nep_adapters::cuda_backend::stage_lammps_device_neighbors_on_device(
               input, external_protocol, workspace,
               protocol_.spin_type_semantics ? device_.view().spin_dof_type_active : nullptr,
               stream, &lammps_device_neighbor_cache_, neighbor_build_id);
@@ -1737,6 +1741,8 @@ class CudaModel : public nep_adapters::Model {
           needs_spin_transfer);
       // The schedule is a permutation. Kernels still read current types per atom.
       force_request.rebuild_type_schedule = !lammps_device_neighbor_cache_.type_schedule_ready;
+      force_request.radial_row_bound = row_bounds.radial;
+      force_request.angular_row_bound = row_bounds.angular;
       force_request.indexed_centers = input.ilist;
       force_request.indexed_center_count = input.inum;
       nep_adapters::cuda_backend::ForcePipelineTimings pipeline_timings;
@@ -1781,6 +1787,7 @@ class CudaModel : public nep_adapters::Model {
       profiler.print(
           stage_ms,
           clear_ms,
+          pipeline_timings.center_force_ms,
           descriptor_ann_ms,
           radial_force_ms,
           angular_force_ms,

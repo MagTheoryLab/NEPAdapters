@@ -525,7 +525,8 @@ std::vector<Case> make_cases() {
 
 // The batch API uses the multi-box kernel even for a single ordinary NEP frame.
 // Use the same isolated cluster with full rows to exercise the subwarp path.
-bool compare_external(const Case& shape, const std::string& path, Prediction reference) {
+bool compare_external(const Case& shape, const std::string& path, Prediction reference,
+                      bool request_per_atom) {
   const int n = static_cast<int>(reference.potential.size());
   std::vector<int> centers(n), types(n), counts(n, n);
   std::vector<int*> rows(n, centers.data());
@@ -549,7 +550,7 @@ bool compare_external(const Case& shape, const std::string& path, Prediction ref
                                 types.data(), type_map, x.data(), nullptr};
   NepaLammpsNeighborResult output{actual.energy.data(), actual.virial.data(),
                                   actual.potential.data(), forces.data(), nullptr,
-                                  virials.data(), nullptr};
+                                  request_per_atom ? virials.data() : nullptr, nullptr};
   NepaModel* model = nullptr;
   if (nepa_load_model("cuda", path.c_str(), &model) != NEPA_STATUS_OK) return false;
   const auto status = nepa_find_force_lammps_neighbors(model, &input, &output);
@@ -570,27 +571,30 @@ bool compare_external(const Case& shape, const std::string& path, Prediction ref
       reference.per_atom_virial[9 * i + c] = per_atom[9 * i + order[c]];
     }
   }
+  if (!request_per_atom) reference.per_atom_virial.clear();
   return compare_prediction(shape, reference, actual);
 }
 
 bool check_descriptor_shapes() {
   // Exercise partial warps, every angular order, and both radial array bounds.
-  for (int index = 0; index <= 10; ++index) {
+  for (int index = 0; index <= 11; ++index) {
     const int n = index <= 8 ? index : 8;
-    const int nr = index == 9 ? 9 : n;
+    // NEP5 with unequal orders, a type bias and all coupled channels.
+    const bool coupled = index == 11;
+    const int nr = coupled ? 3 : (index == 9 ? 9 : n);
     const int basis = index == 10 ? 13 : n + 4;
-    const int dim = nr + 1 + 5 * (n + 1);
-    const int hidden = index == 8 ? 17 : 8;
-    const int ann = (dim + 2) * hidden * 2 + 1;
+    const int dim = nr + 1 + (coupled ? 10 : 5) * (n + 1);
+    const int hidden = n >= 6 ? 81 : 8;
+    const int ann = (dim + 2) * hidden * 2 + (coupled ? 2 : 0) + 1;
     const int coeff = 4 * ((nr + 1) * (basis + 1) + (n + 1) * (n + 5));
     auto values = generated_model_values(ann, coeff, dim);
     for (int i = 0; i < ann + coeff; ++i) values[i] *= i < ann ? 20 : 5;
     Case shape{
         "orders_" + std::to_string(index),
-        "nep4 2 C Si\ncutoff 4 3.5 32 32\nn_max " +
+        std::string(coupled ? "nep5" : "nep4") + " 2 C Si\ncutoff 4 3.5 32 32\nn_max " +
             std::to_string(nr) + " " + std::to_string(n) +
             "\nbasis_size " + std::to_string(basis) + " " +
-            std::to_string(n + 4) + "\nl_max 4 2 0\nANN " +
+            std::to_string(n + 4) + (coupled ? "\nl_max 4 2 1 1 1 1 1" : "\nl_max 4 2 0") + "\nANN " +
             std::to_string(hidden) + " 0\n" + values_text(values),
         {}, 2.0e-5, 2};
     // An isolated center still participates in the same shuffles as dense centers.
@@ -606,7 +610,8 @@ bool check_descriptor_shapes() {
     };
     const auto cpu = predict("cpu");
     if (!compare_prediction(shape, cpu, predict("cuda")) ||
-        !compare_external(shape, model, cpu)) return false;
+        !compare_external(shape, model, cpu, true) ||
+        !compare_external(shape, model, cpu, false)) return false;
   }
   return true;
 }

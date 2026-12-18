@@ -408,6 +408,12 @@ __global__ void stage_lammps_device_neighbors_dual_slot_major(
     }
   }
 
+  // Return the actual row lengths through the existing capacity check.
+  if (threadIdx.x == 0) {
+    atomicMax(overflow + 1, max_warp_radial);
+    atomicMax(overflow + 2, max_warp_angular);
+  }
+
   const int radial_tile_items = warps_per_block * max_warp_radial;
   for (int item = threadIdx.x; item < radial_tile_items; item += blockDim.x) {
     const int slot = item / warps_per_block;
@@ -900,7 +906,7 @@ void throw_lammps_overflow_error(
   throw std::invalid_argument(message);
 }
 
-void check_lammps_overflow_from_device(
+NeighborRowBounds check_lammps_overflow_from_device(
     const ModelProtocol& protocol,
     const DeviceWorkspaceView& view,
     cudaStream_t stream) {
@@ -919,11 +925,12 @@ void check_lammps_overflow_from_device(
   if (host_overflow[0] != 0) {
     throw_lammps_overflow_error(protocol, host_overflow);
   }
+  return {host_overflow[1], host_overflow[2]};
 }
 
 }  // namespace
 
-void stage_lammps_device_neighbors_on_device(
+NeighborRowBounds stage_lammps_device_neighbors_on_device(
     const NepaLammpsDeviceNeighborInput& input,
     const ModelProtocol& protocol,
     DeviceWorkspace& workspace,
@@ -1193,7 +1200,9 @@ void stage_lammps_device_neighbors_on_device(
       view.neighbor_overflow);
   check_cuda(cudaGetLastError(), "stage device LAMMPS neighbors");
 
+  NeighborRowBounds bounds{};
   if (check_types_only) {
+    bounds = {cache->cached_max_cand, cache->cached_max_cand};
     check_cuda(cudaEventSynchronize(cache->type_check_event),
                "synchronize device LAMMPS type overflow");
     if (cache->host_overflow_pinned[0] != 0) {
@@ -1202,7 +1211,7 @@ void stage_lammps_device_neighbors_on_device(
       throw_lammps_overflow_error(protocol, error);
     }
   } else {
-    check_lammps_overflow_from_device(protocol, view, stream);
+    bounds = check_lammps_overflow_from_device(protocol, view, stream);
   }
 
   if (use_cache && !cache_hit) {
@@ -1225,6 +1234,7 @@ void stage_lammps_device_neighbors_on_device(
     cache->cached_max_cand = host_max_cand;
     cache->valid = true;
   }
+  return bounds;
 }
 
 }  // namespace nep_adapters::cuda_backend
