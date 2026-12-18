@@ -526,7 +526,7 @@ std::vector<Case> make_cases() {
 // The batch API uses the multi-box kernel even for a single ordinary NEP frame.
 // Use the same isolated cluster with full rows to exercise the subwarp path.
 bool compare_external(const Case& shape, const std::string& path, Prediction reference,
-                      bool request_per_atom) {
+                      bool request_per_atom, bool skip_isolated = false) {
   const int n = static_cast<int>(reference.potential.size());
   std::vector<int> centers(n), types(n), counts(n, n);
   std::vector<int*> rows(n, centers.data());
@@ -548,6 +548,13 @@ bool compare_external(const Case& shape, const std::string& path, Prediction ref
   int type_map[] = {-1, 0, 1};
   NepaLammpsNeighborInput input{n, n, centers.data(), counts.data(), rows.data(),
                                 types.data(), type_map, x.data(), nullptr};
+  if (skip_isolated) {
+    // Center zero has no neighbors. Excluding it changes only its site energy.
+    input.ilist = centers.data() + 1;
+    input.inum = n - 1;
+    reference.energy[0] -= reference.potential[0];
+    reference.potential[0] = 0;
+  }
   NepaLammpsNeighborResult output{actual.energy.data(), actual.virial.data(),
                                   actual.potential.data(), forces.data(), nullptr,
                                   request_per_atom ? virials.data() : nullptr, nullptr};
@@ -590,6 +597,8 @@ bool check_descriptor_shapes() {
   shapes.push_back({12, 8, 16, 50});       // Maximum supported radial shape.
   shapes.push_back({8, 8, 13, 81});        // Wide basis in a fused block.
   shapes.push_back({3, 8, 12, 81, true});  // NEP5 with all coupled channels.
+  shapes.push_back({8, 8, 12, 120, true}); // Full-block reverse pass, widest network.
+  shapes.push_back({2, 6, 6, 1});          // Empty odd-neuron sum.
   shapes.push_back({3, 5, 7, 50});         // Compact radial, tiled angular.
   for (std::size_t index = 0; index < shapes.size(); ++index) {
     const auto [nr, n, basis, hidden, coupled] = shapes[index];
@@ -621,6 +630,7 @@ bool check_descriptor_shapes() {
     if (!compare_prediction(shape, cpu, predict("cuda")) ||
         !compare_external(shape, model, cpu, true) ||
         !compare_external(shape, model, cpu, false)) return false;
+    if (coupled && !compare_external(shape, model, cpu, true, true)) return false;
   }
   return true;
 }

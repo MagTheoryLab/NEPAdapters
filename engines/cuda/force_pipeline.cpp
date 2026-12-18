@@ -80,11 +80,11 @@ void execute_force_pipeline(
     prepare_lammps_per_atom_virial_sink(atom_count, workspace, stream);
   }
   if (structure::use_center_force(protocol, request)) {
-    // A later step may exceed the block's row limits and reuse this schedule.
+    // Both the fused and staged kernels reuse this permutation until the next rebuild.
     if (request.rebuild_type_schedule && protocol.num_types > 1) {
       build_atom_type_schedule_on_device(protocol, atom_count, workspace, stream);
     }
-    compute_center_forces(protocol, request, model.view(), workspace.view(), stream);
+    compute_center_forces(protocol, request, atom_count, model.view(), workspace.view(), stream);
     timer.split(measured.center_force_ms);
     return;
   }

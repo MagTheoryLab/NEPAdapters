@@ -26,6 +26,7 @@ struct ForcePipelineTimings {
 void compute_center_forces(
     const ModelProtocol& protocol,
     const ForceEvaluationRequest& request,
+    int atom_count,
     const DeviceModelView& model,
     const DeviceWorkspaceView& workspace,
     cudaStream_t stream);

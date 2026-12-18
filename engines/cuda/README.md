@@ -101,7 +101,9 @@ LAMMPS 使用外部全邻居表时，CUDA 后端会根据势文件、当前邻�
 
 `structure_dispatch.hpp` 集中处理模型能力、邻居行长和径向数组容量。三组容量包含零阶，按实际需求选择能容纳模型的最小一组。模型的系数偏移和循环边界始终使用势文件中的真实参数。径向和角向参数可以不同。
 
-`force_request.hpp` 定义邻居来源和输出约定。`force_pipeline.cpp` 负责调用顺序。融合路径在 `center_force.cu` 中按中心复用邻居导数。总 virial 按中心归约，逐原子 virial 按邻居累加，输出边界负责转换到公开顺序。
+`force_request.hpp` 定义邻居来源和输出约定。`force_pipeline.cpp` 负责调用顺序。总 virial 按中心归约，逐原子 virial 按邻居累加，输出边界负责转换到公开顺序。
+
+融合路径在 `center_force.cu` 中用一个线程块处理一个中心，复用邻居导数。多元素模型的中心列表覆盖所有本地原子时，复用已有的元素分组顺序。部分中心列表始终按 `ilist` 取索引。网络反向计算时，描述符维数不超过线程块大小的一半就由两组线程分别累加偶数和奇数编号的神经元，再合并导数。更宽的描述符由每个线程负责一列，一次算完。
 
 `find_force_batch` 即使只有一帧也走多盒入口。修改调度时，用 `test_cuda_structure_dispatch.cpp` 核对边界，再用 `test_cuda_cpu_triclinic_parity.cpp` 对照同一构型的 CPU、批处理和外部邻居结果。
 

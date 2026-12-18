@@ -40,7 +40,10 @@ __global__ void center_pipeline(DeviceModelView model, DeviceWorkspaceView works
                                 const float* transposed, const int* centers, int types,
                                 int radial_basis_count, int angular_basis_count, int dim,
                                 int hidden, int version, BodyChannelConfig body) {
-  const int atom = centers[blockIdx.x], lane = threadIdx.x, warp = lane >> 5,
+  const int atom = centers ? centers[blockIdx.x] :
+      scheduled_atom_index(blockIdx.x, workspace.type_scheduled_atoms,
+                           workspace.type_schedule_active_type_counts, 1);
+  const int lane = threadIdx.x, warp = lane >> 5,
             warp_lane = lane & 31, stride = workspace.atom_capacity;
   const int type = workspace.types[atom], radial_neighbors = workspace.nn_radial[atom],
             angular_neighbors = workspace.nn_angular[atom];
@@ -148,13 +151,24 @@ __global__ void center_pipeline(DeviceModelView model, DeviceWorkspaceView works
                                        energies[3] - (version == 5 ? weights[len - 1] : 0) -
                                        model.ann_type_major_qscaled[types * len]) +
                                 (model.spin_baseline ? model.spin_baseline[type] : 0.);
-  if (lane < dim) {
-    float z = 0;
+  // Split even/odd neurons only when both halves can cover all columns in one pass.
+  constexpr int half_block = structure::center_threads / 2;
+  const bool split = dim <= half_block;
+  const int column = split ? lane % half_block : lane;
+  if (column < dim) {
+    const int first = split ? lane / half_block : 0;
+    const int step = split ? 2 : 1;
+    float sum = 0;
 #pragma unroll 8
-    for (int h = 0; h < hidden; h++) z += delta[h] * weights[h * dim + lane];
-    fp[lane] = z;
+    for (int h = first; h < hidden; h += step)
+      sum += delta[h] * weights[h * dim + column];
+    fp[lane] = sum;
   }
   __syncthreads();
+  if (split) {
+    if (lane < dim) fp[lane] += fp[lane + half_block];
+    __syncthreads();
+  }
   if (lane < Orders) {
     float f[10] = {};
 #pragma unroll
@@ -225,7 +239,7 @@ __global__ void center_pipeline(DeviceModelView model, DeviceWorkspaceView works
 }  // namespace
 
 void compute_center_forces(const ModelProtocol& p, const ForceEvaluationRequest& request,
-                           const DeviceModelView& model,
+                           int atom_count, const DeviceModelView& model,
                            const DeviceWorkspaceView& workspace, cudaStream_t stream) {
   const size_t forward_size =
       static_cast<size_t>(p.num_types) * p.hidden_neurons * p.descriptor_dim;
@@ -236,13 +250,16 @@ void compute_center_forces(const ModelProtocol& p, const ForceEvaluationRequest&
   if (request.virial != VirialOutputMode::per_atom_n2) {
     view.per_atom_virial_float_soa9 = nullptr;
   }
+  // The type schedule permutes all local atoms. A partial ilist must keep its own indices.
+  const bool group_by_type = p.num_types > 1 && request.indexed_center_count == atom_count;
+  const int* centers = group_by_type ? nullptr : request.indexed_centers;
   structure::dispatch_orders(p.n_max_radial, [&](auto radial) {
     structure::dispatch_orders(p.n_max_angular, [&](auto count) {
       if constexpr (decltype(count)::value >= structure::min_center_orders)
         center_pipeline<decltype(count)::value, decltype(radial)::value>
             <<<request.indexed_center_count, structure::center_threads, 0, stream>>>(
                 model, view, model.ann_type_major_qscaled + p.ann_parameter_count,
-                request.indexed_centers, p.num_types, p.basis_size_radial + 1,
+                centers, p.num_types, p.basis_size_radial + 1,
                 p.basis_size_angular + 1, p.descriptor_dim, p.hidden_neurons, p.version,
                 p.body_channels);
     });
