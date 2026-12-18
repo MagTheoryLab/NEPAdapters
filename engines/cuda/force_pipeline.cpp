@@ -1,8 +1,8 @@
 #include "force_pipeline.hpp"
 
 #include "device_operations.hpp"
+#include "structure_dispatch.hpp"
 
-#include <algorithm>
 #include <stdexcept>
 
 #include <cuda_runtime.h>
@@ -58,30 +58,6 @@ class PhaseTimer {
   cudaEvent_t now_ = nullptr;
 };
 
-VirialTarget select_virial_target(const ForceEvaluationRequest& request) {
-  switch (request.virial) {
-    case VirialOutputMode::none:
-      return VirialTarget::none;
-    case VirialOutputMode::total_only:
-      return VirialTarget::center_atom;
-    case VirialOutputMode::per_atom_n2:
-      if (request.topology == ForceNeighborTopology::external_full) {
-        return VirialTarget::center_and_neighbor_float_sink;
-      }
-      return VirialTarget::neighbor_atom;
-  }
-  throw std::invalid_argument("invalid virial output mode");
-}
-
-VirialTarget select_zbl_virial_target(
-    VirialTarget target,
-    bool accumulate_energy_virial) {
-  if (!accumulate_energy_virial) {
-    return VirialTarget::none;
-  }
-  return target;
-}
-
 void execute_force_pipeline(
     const ModelProtocol& protocol,
     const ForceEvaluationRequest& request,
@@ -93,10 +69,25 @@ void execute_force_pipeline(
     cudaStream_t stream) {
   const bool spin_model = protocol.spin_mode != 0;
   const bool has_angular = has_angular_terms(protocol);
+  if (timings) *timings = {};
   ForcePipelineTimings ignored_timings;
   ForcePipelineTimings& measured =
       timings == nullptr ? ignored_timings : *timings;
   PhaseTimer timer(timings != nullptr, stream);
+
+  const auto virial_target = select_virial_target(request);
+  if (virial_target == VirialTarget::center_and_neighbor_float_sink) {
+    prepare_lammps_per_atom_virial_sink(atom_count, workspace, stream);
+  }
+  if (structure::use_center_force(protocol, request)) {
+    // Both the fused and staged kernels reuse this permutation until the next rebuild.
+    if (request.rebuild_type_schedule && protocol.num_types > 1) {
+      build_atom_type_schedule_on_device(protocol, atom_count, workspace, stream);
+    }
+    compute_center_forces(protocol, request, atom_count, model.view(), workspace.view(), stream);
+    timer.split(measured.center_force_ms);
+    return;
+  }
 
   const DescriptorCoreTopology descriptor_topology =
       request.topology == ForceNeighborTopology::batched_multi_box
@@ -117,65 +108,24 @@ void execute_force_pipeline(
       request.rebuild_type_schedule);
   timer.split(measured.descriptor_ann_ms);
 
-  const VirialTarget virial_target = select_virial_target(request);
-  const bool use_per_atom_sink =
-      virial_target == VirialTarget::center_and_neighbor_float_sink;
-  const bool zbl_outputs =
-      request.store_potential || accumulates_virial(virial_target);
-  const bool can_fuse_zbl =
-      protocol.has_zbl &&
-      !protocol.flexible_zbl &&
-      !protocol.use_typewise_cutoff_zbl &&
-      protocol.zbl_outer <= protocol.cutoff_radial;
-  const bool fuse_external_zbl =
-      request.topology == ForceNeighborTopology::external_full &&
-      can_fuse_zbl;
-  const bool fuse_radial_zbl =
-      request.topology == ForceNeighborTopology::single_box_symmetric &&
-      can_fuse_zbl && !zbl_outputs;
-  if (fuse_radial_zbl) {
-    accumulate_radial_and_zbl_forces_on_device(
-        protocol, atom_count, box, model, workspace);
-  } else {
-    if (use_per_atom_sink) {
-      prepare_lammps_per_atom_virial_sink(atom_count, workspace, stream);
-    }
-    switch (request.topology) {
-      case ForceNeighborTopology::batched_multi_box:
-        accumulate_radial_forces_batched(
-            protocol,
-            atom_count,
-            model,
-            workspace,
-            virial_target);
-        break;
-      case ForceNeighborTopology::single_box_symmetric:
+  const bool fuse_zbl = structure::fuse_zbl(protocol, request);
+  switch (request.topology) {
+    case ForceNeighborTopology::batched_multi_box:
+      accumulate_radial_forces_batched(protocol, atom_count, model, workspace, virial_target);
+      break;
+    case ForceNeighborTopology::single_box_symmetric:
+      if (fuse_zbl) {
+        accumulate_radial_and_zbl_forces_on_device(protocol, atom_count, box, model, workspace);
+      } else {
         accumulate_radial_forces_on_device(
-            protocol,
-            atom_count,
-            box,
-            model,
-            workspace,
-            virial_target,
-            true);
-        break;
-      case ForceNeighborTopology::external_full: {
-        ModelProtocol radial_protocol = protocol;
-        radial_protocol.has_zbl = fuse_external_zbl;
-        accumulate_lammps_radial_forces_on_device(
-            radial_protocol,
-            atom_count,
-            box,
-            model,
-            workspace,
-            virial_target,
-            request.store_potential,
-            false,
-            false,
-            stream);
-        break;
+            protocol, atom_count, box, model, workspace, virial_target, true);
       }
-    }
+      break;
+    case ForceNeighborTopology::external_full:
+      accumulate_lammps_radial_forces_on_device(
+          protocol, atom_count, box, model, workspace, virial_target, fuse_zbl,
+          request.store_potential, stream);
+      break;
   }
   timer.split(measured.radial_force_ms);
 
@@ -199,14 +149,15 @@ void execute_force_pipeline(
   }
   timer.split(measured.angular_force_ms);
 
-  if (protocol.has_zbl && !fuse_radial_zbl && !fuse_external_zbl) {
+  if (protocol.has_zbl && !fuse_zbl) {
+    const bool zbl_outputs = request.store_potential || accumulates_virial(virial_target);
     if (request.topology == ForceNeighborTopology::batched_multi_box) {
       accumulate_zbl_forces_batched(
           protocol,
           atom_count,
           model,
           workspace,
-          select_zbl_virial_target(virial_target, zbl_outputs));
+          virial_target);
     } else {
       accumulate_zbl_forces_on_device(
           protocol,
@@ -215,7 +166,7 @@ void execute_force_pipeline(
           model,
           workspace,
           zbl_outputs,
-          select_zbl_virial_target(virial_target, zbl_outputs),
+          virial_target,
           stream);
     }
   }

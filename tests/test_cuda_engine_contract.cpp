@@ -388,9 +388,9 @@ int main() {
   int lmp_types[] = {1, 2, 1, 2};
   int lmp_type_map[] = {-1, 0, 1};
   double lmp_x0[] = {0.0, 1.0, 2.0};
-  double lmp_x1[] = {3.0, 4.0, 5.0};
+  double lmp_x1[] = {4.5, 1.0, 2.0};
   double lmp_x2[] = {6.0, 7.0, 8.0};
-  double lmp_x3[] = {9.0, 10.0, 11.0};
+  double lmp_x3[] = {7.0, 8.0, 9.0};
   double* lmp_positions[] = {lmp_x0, lmp_x1, lmp_x2, lmp_x3};
   NepaLammpsNeighborInput staged_lmp_input{};
   staged_lmp_input.nlocal = 3;
@@ -401,10 +401,12 @@ int main() {
   staged_lmp_input.types = lmp_types;
   staged_lmp_input.type_map = lmp_type_map;
   staged_lmp_input.positions = lmp_positions;
+  auto staging_protocol = protocol;
+  staging_protocol.num_types = 2;
   const nep_adapters::cuda_backend::HostExternalNeighborStaging staged_external =
       nep_adapters::cuda_backend::stage_lammps_external_neighbors(
           staged_lmp_input,
-          protocol);
+          staging_protocol);
   if (staged_external.atom_capacity != 4 ||
       staged_external.active_atom_count != 2 ||
       staged_external.types[1] != 1 ||
@@ -412,10 +414,10 @@ int main() {
       staged_external.positions_soa3[6] != 7.0 ||
       staged_external.positions_soa3[10] != 8.0 ||
       staged_external.active_atom_indices[1] != 2 ||
-      staged_external.nn_radial[0] != 2 ||
-      staged_external.nn_angular[2] != 1 ||
-      staged_external.nl_radial_slot_major[4] != 2 ||
-      staged_external.nl_angular_slot_major[2] != 3) {
+      staged_external.nn_radial[0] != 1 ||
+      staged_external.nn_angular[0] != 0 || staged_external.nn_angular[2] != 1 ||
+      staged_external.nl_radial_slot_major.at(0) != 1 ||
+      staged_external.nl_angular_slot_major.at(2) != 3) {
     return EXIT_FAILURE;
   }
 

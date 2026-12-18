@@ -1,4 +1,5 @@
 #include "device_model.hpp"
+#include "structure_dispatch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -273,6 +274,21 @@ HostModelParameters load_host_model_parameters(const std::string& model_path) {
       for (std::size_t d = 0; d < dim; ++d) {
         packed.ann_type_major_qscaled[
             block.w0_offset + neuron * dim + d] *= packed.q_scaler[d];
+      }
+    }
+  }
+  // The fused forward pass reads consecutive neurons. The reverse pass
+  // still uses the original q-scaled rows at the front of this buffer.
+  if (structure::supports_center_force(protocol)) {
+    auto& weights = packed.ann_type_major_qscaled;
+    const auto offset = weights.size();
+    weights.resize(offset + num_types * w0_count);
+    for (std::size_t type = 0; type < num_types; ++type) {
+      const auto w0 = packed.ann_blocks[type].w0_offset;
+      for (std::size_t d = 0; d < dim; ++d) {
+        for (std::size_t h = 0; h < hidden; ++h) {
+          weights[offset + (type * dim + d) * hidden + h] = weights[w0 + h * dim + d];
+        }
       }
     }
   }

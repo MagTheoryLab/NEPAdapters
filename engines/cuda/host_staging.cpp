@@ -23,42 +23,6 @@ int mapped_lammps_type(const NepaLammpsNeighborInput& input, int atom) {
   return mapped;
 }
 
-void stage_lammps_neighbor_slots(
-    const NepaLammpsNeighborInput& input,
-    int atom_capacity,
-    int neighbor_capacity,
-    std::vector<int>& counts,
-    std::vector<int>& slots) {
-  counts.assign(static_cast<std::size_t>(atom_capacity), 0);
-  slots.assign(
-      static_cast<std::size_t>(atom_capacity) *
-          static_cast<std::size_t>(neighbor_capacity),
-      0);
-
-  for (int active = 0; active < input.inum; ++active) {
-    const int atom = input.ilist[active];
-    require(atom >= 0 && atom < atom_capacity, "active atom out of range");
-    const int neighbor_count = input.numneigh[atom];
-    require(neighbor_count >= 0, "negative neighbor count");
-    require(
-        neighbor_count <= neighbor_capacity,
-        "neighbor count exceeds CUDA workspace capacity");
-    counts[static_cast<std::size_t>(atom)] = neighbor_count;
-
-    if (neighbor_count == 0) {
-      continue;
-    }
-    require(input.firstneigh[atom] != nullptr, "missing LAMMPS neighbor row");
-    for (int slot = 0; slot < neighbor_count; ++slot) {
-      const int neighbor = input.firstneigh[atom][slot] & kLammpsNeighborMask;
-      require(neighbor >= 0 && neighbor < atom_capacity, "neighbor atom out of range");
-      slots[static_cast<std::size_t>(atom) +
-            static_cast<std::size_t>(atom_capacity) *
-                static_cast<std::size_t>(slot)] = neighbor;
-    }
-  }
-}
-
 }  // namespace
 
 HostBatchStaging stage_batch_for_internal_neighbors(
@@ -156,7 +120,7 @@ HostExternalNeighborStaging stage_lammps_external_neighbors(
     const NepaLammpsNeighborInput& input,
     const ModelProtocol& protocol) {
   require(input.nlocal >= 0, "negative nlocal");
-  require(input.inum >= 0, "negative inum");
+  require(input.inum > 0 && input.inum <= input.nlocal, "invalid inum");
   require(input.ilist != nullptr, "missing ilist");
   require(input.numneigh != nullptr, "missing numneigh");
   require(input.firstneigh != nullptr, "missing firstneigh");
@@ -167,8 +131,7 @@ HostExternalNeighborStaging stage_lammps_external_neighbors(
   int atom_capacity = input.nlocal;
   for (int active = 0; active < input.inum; ++active) {
     const int atom = input.ilist[active];
-    require(atom >= 0, "negative active atom index");
-    atom_capacity = std::max(atom_capacity, atom + 1);
+    require(atom >= 0 && atom < input.nlocal, "active atom out of range");
     const int neighbor_count = input.numneigh[atom];
     require(neighbor_count >= 0, "negative neighbor count");
     if (neighbor_count > 0) {
@@ -188,9 +151,23 @@ HostExternalNeighborStaging stage_lammps_external_neighbors(
   staging.positions_soa3.assign(static_cast<std::size_t>(atom_capacity) * 3, 0.0);
   staging.active_atom_indices.assign(input.ilist, input.ilist + input.inum);
 
+  if (protocol.spin_mode) {
+    require(input.spins != nullptr, "spin model requires LAMMPS spins");
+    staging.spins_soa3.resize(staging.positions_soa3.size());
+  }
   for (int atom = 0; atom < atom_capacity; ++atom) {
     require(input.positions[atom] != nullptr, "missing LAMMPS position row");
-    staging.types[static_cast<std::size_t>(atom)] = mapped_lammps_type(input, atom);
+    const int type = mapped_lammps_type(input, atom);
+    require(type < protocol.num_types, "mapped LAMMPS type out of range");
+    staging.types[atom] = type;
+    if (protocol.spin_mode) {
+      const double* spin = input.spins[atom];
+      require(spin != nullptr, "missing LAMMPS spin row");
+      if (!protocol.spin_type_semantics || protocol.spin_dof_type_active.at(type)) {
+        for (int d = 0; d < 3; ++d)
+          staging.spins_soa3[atom + std::size_t(d) * atom_capacity] = spin[d] * spin[3];
+      }
+    }
     staging.positions_soa3[static_cast<std::size_t>(atom)] = input.positions[atom][0];
     staging.positions_soa3[static_cast<std::size_t>(atom_capacity + atom)] =
         input.positions[atom][1];
@@ -198,19 +175,34 @@ HostExternalNeighborStaging stage_lammps_external_neighbors(
         input.positions[atom][2];
   }
 
-  stage_lammps_neighbor_slots(
-      input,
-      atom_capacity,
-      protocol.neighbor_capacity_radial,
-      staging.nn_radial,
-      staging.nl_radial_slot_major);
-  stage_lammps_neighbor_slots(
-      input,
-      atom_capacity,
-      protocol.neighbor_capacity_angular,
-      staging.nn_angular,
-      staging.nl_angular_slot_major);
-
+  // Skin candidates do not consume slots until they pass the physical cutoff.
+  auto& radial = staging.nn_radial;
+  auto& angular = staging.nn_angular;
+  radial.resize(atom_capacity);
+  angular.resize(atom_capacity);
+  const double rc = std::max(protocol.cutoff_neighbor, protocol.zbl_outer);
+  const double ac = protocol.cutoff_angular;
+  const bool has_angular = protocol.body_channels.channel_count() > 0;
+  std::vector<bool> seen(input.nlocal);
+  for (int i : staging.active_atom_indices) {
+    require(!seen[i], "duplicate LAMMPS center");
+    seen[i] = true;
+    for (int slot = 0; slot < input.numneigh[i]; ++slot) {
+      const int j = input.firstneigh[i][slot] & kLammpsNeighborMask;
+      if (i == j) continue;
+      const auto append = [&](int& count, std::vector<int>& slots) {
+        const auto offset = std::size_t(count++) * atom_capacity;
+        if (offset == slots.size()) slots.resize(offset + atom_capacity);
+        slots[offset + i] = j;
+      };
+      const double dx = input.positions[j][0] - input.positions[i][0];
+      const double dy = input.positions[j][1] - input.positions[i][1];
+      const double dz = input.positions[j][2] - input.positions[i][2];
+      const double r2 = dx * dx + dy * dy + dz * dz;
+      if (r2 <= rc * rc) append(radial[i], staging.nl_radial_slot_major);
+      if (has_angular && r2 <= ac * ac) append(angular[i], staging.nl_angular_slot_major);
+    }
+  }
   return staging;
 }
 

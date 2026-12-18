@@ -123,6 +123,8 @@ struct DeviceWorkspaceView {
   int* spin_nl = nullptr;
 };
 
+struct HostExternalNeighborStaging;
+
 class DeviceWorkspace {
  public:
   explicit DeviceWorkspace(const WorkspacePlan& plan);
@@ -136,6 +138,7 @@ class DeviceWorkspace {
   DeviceWorkspaceView view() const;
   DeviceWorkspaceSummary summary() const;
 
+  void upload_lammps(const HostExternalNeighborStaging& staging);
   void reset_runtime_overrides();
   void override_types(int* device_types);
   void override_positions_soa3(double* device_positions_soa3);

@@ -1,6 +1,7 @@
 #include "nep_adapters/api.h"
 #include "nep_adapters/engines/cpu.hpp"
 #include "nep_adapters/engines/cuda.hpp"
+#include "nep_adapters/virial_order.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -522,6 +523,118 @@ std::vector<Case> make_cases() {
   return cases;
 }
 
+// The batch API uses the multi-box kernel even for a single ordinary NEP frame.
+// Use the same isolated cluster with full rows to exercise the subwarp path.
+bool compare_external(const Case& shape, const std::string& path, Prediction reference,
+                      bool request_per_atom, bool skip_isolated = false) {
+  const int n = static_cast<int>(reference.potential.size());
+  std::vector<int> centers(n), types(n), counts(n, n);
+  std::vector<int*> rows(n, centers.data());
+  std::vector<double*> x(n), forces(n), virials(n);
+  auto positions = shape.positions;
+  Prediction actual;
+  actual.energy.resize(1);
+  actual.potential.resize(n);
+  actual.forces.resize(3 * n);
+  actual.virial.resize(6);
+  actual.per_atom_virial.resize(9 * n);
+  for (int i = 0; i < n; ++i) {
+    centers[i] = i;
+    types[i] = 1 + i % shape.type_cycle;
+    x[i] = positions.data() + 3 * i;
+    forces[i] = actual.forces.data() + 3 * i;
+    virials[i] = actual.per_atom_virial.data() + 9 * i;
+  }
+  int type_map[] = {-1, 0, 1};
+  NepaLammpsNeighborInput input{n, n, centers.data(), counts.data(), rows.data(),
+                                types.data(), type_map, x.data(), nullptr};
+  if (skip_isolated) {
+    // Center zero has no neighbors. Excluding it changes only its site energy.
+    input.ilist = centers.data() + 1;
+    input.inum = n - 1;
+    reference.energy[0] -= reference.potential[0];
+    reference.potential[0] = 0;
+  }
+  NepaLammpsNeighborResult output{actual.energy.data(), actual.virial.data(),
+                                  actual.potential.data(), forces.data(), nullptr,
+                                  request_per_atom ? virials.data() : nullptr, nullptr};
+  NepaModel* model = nullptr;
+  if (nepa_load_model("cuda", path.c_str(), &model) != NEPA_STATUS_OK) return false;
+  const auto status = nepa_find_force_lammps_neighbors(model, &input, &output);
+  nepa_free_model(model);
+  if (status != NEPA_STATUS_OK) {
+    std::cerr << shape.name << " external: " << nepa_last_error_message() << "\n";
+    return false;
+  }
+  const auto raw = reference.virial;
+  reference.virial.resize(6);
+  for (int c = 0; c < 6; ++c) {
+    reference.virial[c] = nep_adapters::lammps_voigt6_from_nep_compute_raw9(raw.data(), c);
+  }
+  constexpr int order[] = {0, 4, 8, 1, 2, 5, 3, 6, 7};
+  const auto per_atom = reference.per_atom_virial;
+  for (int i = 0; i < n; ++i) {
+    for (int c = 0; c < 9; ++c) {
+      reference.per_atom_virial[9 * i + c] = per_atom[9 * i + order[c]];
+    }
+  }
+  if (!request_per_atom) reference.per_atom_virial.clear();
+  return compare_prediction(shape, reference, actual);
+}
+
+bool check_descriptor_shapes() {
+  // Exercise partial warps, every angular order, and both radial array bounds.
+  struct Shape {
+    int radial, angular, radial_basis, hidden;
+    bool coupled = false;
+  };
+  std::vector<Shape> shapes;
+  for (int n = 0; n <= 8; ++n) {
+    const int hidden = n < 6 ? 8 : (n == 6 ? 16 : 81);
+    shapes.push_back({n, n, n + 4, hidden});
+  }
+  shapes.push_back({9, 8, 12, 81});        // First order above the medium tile.
+  shapes.push_back({12, 8, 16, 50});       // Maximum supported radial shape.
+  shapes.push_back({8, 8, 13, 81});        // Wide basis in a fused block.
+  shapes.push_back({3, 8, 12, 81, true});  // NEP5 with all coupled channels.
+  shapes.push_back({8, 8, 12, 120, true}); // Full-block reverse pass, widest network.
+  shapes.push_back({2, 6, 6, 1});          // Empty odd-neuron sum.
+  shapes.push_back({3, 5, 7, 50});         // Compact radial, tiled angular.
+  for (std::size_t index = 0; index < shapes.size(); ++index) {
+    const auto [nr, n, basis, hidden, coupled] = shapes[index];
+    const int dim = nr + 1 + (coupled ? 10 : 5) * (n + 1);
+    const int ann = (dim + 2) * hidden * 2 + (coupled ? 2 : 0) + 1;
+    const int coeff = 4 * ((nr + 1) * (basis + 1) + (n + 1) * (n + 5));
+    auto values = generated_model_values(ann, coeff, dim);
+    for (int i = 0; i < ann + coeff; ++i) values[i] *= i < ann ? 20 : 5;
+    Case shape{
+        "orders_" + std::to_string(index),
+        std::string(coupled ? "nep5" : "nep4") + " 2 C Si\ncutoff 4 3.5 32 32\nn_max " +
+            std::to_string(nr) + " " + std::to_string(n) +
+            "\nbasis_size " + std::to_string(basis) + " " +
+            std::to_string(n + 4) + (coupled ? "\nl_max 4 2 1 1 1 1 1" : "\nl_max 4 2 0") + "\nANN " +
+            std::to_string(hidden) + " 0\n" + values_text(values),
+        {}, 2.0e-5, 2};
+    // An isolated center still participates in the same shuffles as dense centers.
+    shape.positions = {7.8, 7.5, 5.75};
+    for (int i = 0; i < 16; ++i) {
+      shape.positions.insert(shape.positions.end(),
+          {1.8 * (i % 3), 1.9 * ((i / 3) % 3), 2.0 * (i / 9) + 0.03 * i});
+    }
+    const auto model = write_model(shape);
+    auto predict = [&](const char* engine) {
+      return evaluate_batch(engine, model, {17}, {0}, shape.positions,
+                            triclinic_box(), {1, 1, 1}, shape.type_cycle);
+    };
+    const auto cpu = predict("cpu");
+    if (!compare_prediction(shape, cpu, predict("cuda")) ||
+        !compare_external(shape, model, cpu, true) ||
+        !compare_external(shape, model, cpu, false)) return false;
+    if (coupled && !compare_external(shape, model, cpu, true, true)) return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -530,6 +643,7 @@ int main() {
     return EXIT_FAILURE;
   }
 
+  if (!check_descriptor_shapes()) return EXIT_FAILURE;
   for (const Case& test_case : make_cases()) {
     const std::string model_path = write_model(test_case);
     const Prediction cpu = evaluate_single(

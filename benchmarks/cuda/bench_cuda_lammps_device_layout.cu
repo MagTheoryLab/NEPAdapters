@@ -983,10 +983,15 @@ void clear_workspace_outputs(nep_adapters::cuda_backend::DeviceWorkspace& worksp
   clear(view.virial_soa9, 9);
 }
 
-nep_adapters::cuda_backend::ForceEvaluationRequest reused_force_request(const Options& options) {
+nep_adapters::cuda_backend::ForceEvaluationRequest reused_force_request(
+    const Options& options, const NepaLammpsDeviceNeighborInput& input,
+    nep_adapters::cuda_backend::NeighborRowBounds bounds) {
   using namespace nep_adapters::cuda_backend;
   ForceEvaluationRequest request;
   request.topology = ForceNeighborTopology::external_full;
+  request.indexed_centers = input.ilist;
+  request.indexed_center_count = input.inum;
+  request.row_bounds = bounds;
   request.store_potential = options.write_totals || options.write_per_atom;
   request.virial = options.write_per_atom ? VirialOutputMode::per_atom_n2 :
       options.write_totals ? VirialOutputMode::total_only : VirialOutputMode::none;
@@ -999,8 +1004,7 @@ void run_reused_workspace_once(
     const nep_adapters::cuda_backend::DeviceModel& model,
     const LayoutStorage& storage,
     nep_adapters::cuda_backend::DeviceWorkspace& workspace,
-    const Options& options,
-    bool check_overflow) {
+    const Options& options) {
   NepaLammpsDeviceNeighborInput input = make_device_input(storage);
 
   NepaLammpsDeviceNeighborResult result{};
@@ -1021,12 +1025,12 @@ void run_reused_workspace_once(
   result.spin_transfer_per_atom_row_major9 = options.write_spin_transfer ? storage.spin_transfer : nullptr;
   result.spin_transfer_atom_stride = 9;
   result.spin_transfer_component_stride = 1;
-  nep_adapters::cuda_backend::stage_lammps_device_neighbors_on_device(
-      input, protocol, workspace, check_overflow,
+  const auto bounds = nep_adapters::cuda_backend::stage_lammps_device_neighbors_on_device(
+      input, protocol, workspace,
       protocol.spin_type_semantics ? model.view().spin_dof_type_active : nullptr);
   clear_workspace_outputs(workspace);
   nep_adapters::cuda_backend::run_force_pipeline(
-      protocol, reused_force_request(options), storage.atom_count,
+      protocol, reused_force_request(options, input, bounds), storage.atom_count,
       make_nonperiodic_box(), model, workspace);
   nep_adapters::cuda_backend::write_lammps_device_outputs(
       input, result, workspace, protocol.spin_mode ? model.view().spin_dof_type_active : nullptr);
@@ -1037,8 +1041,7 @@ ReusedWorkspaceTiming run_reused_workspace_once_breakdown(
     const nep_adapters::cuda_backend::DeviceModel& model,
     const LayoutStorage& storage,
     nep_adapters::cuda_backend::DeviceWorkspace& workspace,
-    const Options& options,
-    bool check_overflow) {
+    const Options& options) {
   ReusedWorkspaceTiming timing{};
   NepaLammpsDeviceNeighborInput input = make_device_input(storage);
 
@@ -1060,20 +1063,22 @@ ReusedWorkspaceTiming run_reused_workspace_once_breakdown(
   result.spin_transfer_per_atom_row_major9 = options.write_spin_transfer ? storage.spin_transfer : nullptr;
   result.spin_transfer_atom_stride = 9;
   result.spin_transfer_component_stride = 1;
+  nep_adapters::cuda_backend::NeighborRowBounds bounds;
   timing.stage_ms = time_synchronized_phase([&]() {
-    nep_adapters::cuda_backend::stage_lammps_device_neighbors_on_device(
-        input, protocol, workspace, check_overflow,
+    bounds = nep_adapters::cuda_backend::stage_lammps_device_neighbors_on_device(
+        input, protocol, workspace,
         protocol.spin_type_semantics ? model.view().spin_dof_type_active : nullptr);
   });
   timing.clear_ms = time_synchronized_phase([&]() { clear_workspace_outputs(workspace); });
   nep_adapters::cuda_backend::ForcePipelineTimings pipeline;
   nep_adapters::cuda_backend::run_force_pipeline(
-      protocol, reused_force_request(options), storage.atom_count,
+      protocol, reused_force_request(options, input, bounds), storage.atom_count,
       make_nonperiodic_box(), model, workspace, &pipeline);
-  // The production pipeline times descriptor + ANN together.
+  // A fused step charges the entire center kernel to force_ms.
   timing.descriptor_ms = pipeline.descriptor_ann_ms;
-  timing.force_ms = pipeline.radial_force_ms + pipeline.angular_force_ms +
-      pipeline.zbl_force_ms + pipeline.spin_density_ms;
+  timing.force_ms = pipeline.center_force_ms + pipeline.radial_force_ms +
+      pipeline.angular_force_ms + pipeline.zbl_force_ms + pipeline.spin_onsite_ms +
+      pipeline.spin_density_ms + pipeline.spin_chiral_ms;
   timing.output_ms = time_synchronized_phase([&]() {
     nep_adapters::cuda_backend::write_lammps_device_outputs(
         input, result, workspace, protocol.spin_mode ? model.view().spin_dof_type_active : nullptr);
@@ -1106,8 +1111,7 @@ ReusedWorkspaceTiming time_reused_workspace_layout(
         model,
         storage,
         workspace,
-        options,
-        i == 0);
+        options);
   }
   check_cuda(cudaDeviceSynchronize(), "sync reused warmup");
 
@@ -1119,8 +1123,7 @@ ReusedWorkspaceTiming time_reused_workspace_layout(
           model,
           storage,
           workspace,
-          options,
-          false);
+          options);
       timing.total_ms += iter.total_ms;
       timing.stage_ms += iter.stage_ms;
       timing.clear_ms += iter.clear_ms;
@@ -1149,8 +1152,7 @@ ReusedWorkspaceTiming time_reused_workspace_layout(
         model,
         storage,
         workspace,
-        options,
-        false);
+        options);
   }
   check_cuda(cudaDeviceSynchronize(), "sync reused timing");
   const auto end = std::chrono::steady_clock::now();

@@ -13,7 +13,7 @@ namespace nep_adapters::cuda_backend {
 namespace {
 
 constexpr int kWarpSize = 32;
-constexpr int kAnnThreadsPerAtom = 4;
+constexpr int kAnnThreadsPerAtom = 8;
 constexpr int kAnnAtomsPerWarp = kWarpSize / kAnnThreadsPerAtom;
 constexpr int kPreferredAnnWarpsPerBlock = 4;
 constexpr int kAnnScheduleThreads = 256;

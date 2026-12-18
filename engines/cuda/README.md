@@ -33,7 +33,7 @@ qNEP 默认使用 direct reciprocal-space。实验性单节点 PPPM 只有在 `N
 ## 代码边界
 
 - `cuda_engine.cpp`：engine 接口和调用方特定 staging；
-- `force_pipeline.*`：模型驱动的完整 force dataflow。调用方提供 topology 与输出请求；普通/spin 选择、ZBL 组合和 virial 放置都留在模块内部；
+- `force_pipeline.*`：模型驱动的完整 force dataflow。调用方提供邻居来源和输出请求，后端决定计算顺序、ZBL 融合和 virial 写入方式。
 - `device_operations.hpp`：device staging、邻居构建、descriptor、ANN、force 和输出的唯一私有接口。各 `.cu` 文件是独立 CUDA 编译单元，不是公共模块；
 - `spin_density.cu`：密度描述符与反向力计算的调度；`spin_density_kernels.cuh` 和 `spin_density_md_layouts.cuh` 改编自 c516 的 generic/编译布局，常用 C3L2S2 使用四线程协作；
 - `model_protocol.*`：模型协议解析与参数数量；
@@ -57,7 +57,7 @@ kernel 应依赖这些内部契约，不得重复解析模型文本或复制 buf
 CUDA engine 有 2 种输入模式：
 
 1. `find_force_batch` 接受坐标、盒子和结构 metadata，由 internal-neighbor workspace 构建邻居表；
-2. `find_force_lammps_neighbors` 接受 LAMMPS 风格外部邻居表，stage active atom，并复用调用方 topology。
+2. 外部完整邻居表由 `find_force_lammps_neighbors` 或 `find_force_lammps_device_neighbors_ex` 提供。两者采用相同的中心和 ghost 归属，见[外部邻居约定](../../docs/design.md#lammps-kokkos-边界)。
 
 batch box 使用 NEP/GPUMD 3×3 顺序：`ax,bx,cx, ay,by,cy, az,bz,cz`。Triclinic 路径直接使用该矩阵完成 fractional-to-Cartesian 转换。
 
@@ -66,14 +66,14 @@ batch box 使用 NEP/GPUMD 3×3 顺序：`ax,bx,cx, ay,by,cy, az,bz,cz`。Tricli
 `host_staging.*` 负责：
 
 - 将 batch AoS position 转为 SoA position 和 per-structure metadata；
-- 将 LAMMPS 的 `ilist`、`numneigh`、`firstneigh` 转为 active atom index 和 slot-major 邻居数组。
+- 将 LAMMPS 的类型映射到模型类型，按截断筛选邻居行，再由 `DeviceWorkspace::upload_lammps` 上传中心索引、SoA 数据和 slot-major 邻居数组。
 
 ### Device 数据准备
 
 `device_staging.cu` 负责：
 
 - direct batch：复制 raw host array，在 GPU 上执行 AoS-to-SoA 和 `atom_to_structure`；
-- LAMMPS host-neighbor：host 侧先 gather `double**`/`int**` 行，再由 CUDA kernel 完成 type map 与 dense slot-major 邻居打包。
+- LAMMPS device 输入可按邻居代次缓存 row-major 候选行。缓存命中、重建和关闭缓存都用同一个 kernel 按当前距离筛选并转成 slot-major。
 
 ## 邻居表
 
@@ -91,6 +91,21 @@ internal-neighbor builder 支持正交和 triclinic 全周期盒子。它在 fra
 正确性测试使用独立 brute-force PBC oracle，包含倾斜 triclinic 盒子。all-pairs 只能作为小测试 oracle，不能进入生产 descriptor/force dataflow。
 
 ## Descriptor、ANN 与力
+
+LAMMPS 使用外部全邻居表时，CUDA 后端会根据势文件、当前邻居行长度和输出请求自动选择计算方式。无需调整输入参数。临时设置 `NEP_ADAPTERS_PROFILE_PAIR=5` 可以查看前五次调用的分段计时。融合时看 `center_force_ms`，分阶段时看 `descriptor_ann_ms`、`radial_force_ms` 和 `angular_force_ms`。计时会引入同步，正式测速时请关闭。
+
+| 计算方式 | 适用条件 |
+|---|---|
+| 按中心融合 | 普通单隐层 NEP4/5，无 ZBL、自旋和电荷，三体 L 为 1–4，径向 `n_max` 为 0–8，角向 `n_max` 为 6–8。外部中心列表非空，径向、角向邻居行长度上界分别为 128、64。支持总量和逐原子应力。 |
+| 分阶段计算 | 其他受支持的模型、超出行长上限的步骤，以及多盒批处理。单盒、L ≤ 4 且中心数至少 16 时，描述符用四线程协作。高阶角向计算会根据线程块数量与 GPU 的 SM 数量选择并行方式。 |
+
+`structure_dispatch.hpp` 集中处理模型能力、邻居行长和径向数组容量。三组容量包含零阶，按实际需求选择能容纳模型的最小一组。模型的系数偏移和循环边界始终使用势文件中的真实参数。径向和角向参数可以不同。
+
+`force_request.hpp` 定义邻居来源和输出约定。`force_pipeline.cpp` 负责调用顺序。总 virial 按中心归约，逐原子 virial 按邻居累加，输出边界负责转换到公开顺序。
+
+融合路径在 `center_force.cu` 中用一个线程块处理一个中心，复用邻居导数。多元素模型的中心列表覆盖所有本地原子时，复用已有的元素分组顺序。部分中心列表始终按 `ilist` 取索引。网络反向计算时，描述符维数不超过线程块大小的一半就由两组线程分别累加偶数和奇数编号的神经元，再合并导数。更宽的描述符由每个线程负责一列，一次算完。
+
+`find_force_batch` 即使只有一帧也走多盒入口。修改调度时，用 `test_cuda_structure_dispatch.cpp` 核对边界，再用 `test_cuda_cpu_triclinic_parity.cpp` 对照同一构型的 CPU、批处理和外部邻居结果。
 
 `angular_descriptor.cu` 提供普通、spin 和 charge 共用的结构 descriptor core：
 

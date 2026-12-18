@@ -11,6 +11,7 @@ add_library(NEPAdapters::cuda ALIAS nep_adapters_cuda)
 find_package(CUDAToolkit REQUIRED)
 target_sources(nep_adapters_cuda PRIVATE
   ann_energy.cu
+  center_force.cu
   angular_descriptor.cu
   angular_force.cu
   device_model.cu
@@ -19,6 +20,7 @@ target_sources(nep_adapters_cuda PRIVATE
   internal_neighbor_builder.cu
   device_output.cu
   qnep_charge.cu
+  radial_basis_device.cuh
   radial_force.cu
   runtime_probe.cu
   spin_density.cu
@@ -33,6 +35,7 @@ target_sources(nep_adapters_cuda PRIVATE
 )
 set_source_files_properties(
   ann_energy.cu
+  center_force.cu
   angular_descriptor.cu
   angular_force.cu
   device_model.cu

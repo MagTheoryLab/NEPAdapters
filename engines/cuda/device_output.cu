@@ -50,6 +50,19 @@ __device__ __forceinline__ double lammps_voigt_component(
   return 0.0;
 }
 
+// An empty neighbor row still has ANN bias. Only ilist atoms own energies.
+// Partial lists can use the finished descriptor buffer as a membership mask.
+__global__ void mask_inactive_potentials(
+    int nlocal, int inum, const int* ilist, float* active, double* potential) {
+  for (int i = threadIdx.x; i < nlocal; i += blockDim.x) active[i] = 0;
+  __syncthreads();
+  for (int i = threadIdx.x; i < inum; i += blockDim.x) active[ilist[i]] = 1;
+  __syncthreads();
+  for (int i = threadIdx.x; i < nlocal; i += blockDim.x) {
+    if (!active[i]) potential[i] = 0;
+  }
+}
+
 __global__ void write_lammps_atom_outputs(
     int potential_atom_count,
     int virial_atom_count,
@@ -441,6 +454,12 @@ void write_lammps_device_outputs(
         result.mforces != nullptr ? view.types : nullptr,
         result.mforces != nullptr ? spin_dof_type_active : nullptr);
     check_cuda(cudaGetLastError(), "write device LAMMPS forces");
+  }
+
+  if (input.inum < input.nlocal && (write_totals || result.potential_per_atom)) {
+    mask_inactive_potentials<<<1, kThreads, 0, stream>>>(
+        input.nlocal, input.inum, input.ilist, view.descriptors, view.potential);
+    check_cuda(cudaGetLastError(), "mask inactive LAMMPS potentials");
   }
 
   const int virial_output_atom_count =

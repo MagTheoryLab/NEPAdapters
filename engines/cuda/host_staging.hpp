@@ -23,6 +23,7 @@ struct HostExternalNeighborStaging {
   int active_atom_count = 0;
   std::vector<int> types;
   std::vector<double> positions_soa3;
+  std::vector<double> spins_soa3;
   std::vector<int> active_atom_indices;
   std::vector<int> nn_radial;
   std::vector<int> nl_radial_slot_major;

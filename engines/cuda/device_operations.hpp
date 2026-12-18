@@ -2,6 +2,7 @@
 
 #include "device_model.hpp"
 #include "device_workspace.hpp"
+#include "force_request.hpp"
 #include "model_protocol.hpp"
 #include "simulation_box.hpp"
 
@@ -15,24 +16,6 @@ namespace nep_adapters::cuda_backend {
 
 // Internal device-operation interface used by CUDA orchestration and focused
 // kernel tests. The public engine interface remains outside engines/cuda.
-
-// Internal virial placement used by force launchers. Model/output decisions
-// are made by force_pipeline; kernels only receive the placement they need.
-enum class VirialTarget {
-  none,
-  center_atom,
-  neighbor_atom,
-  center_and_neighbor_float_sink,
-};
-
-constexpr bool accumulates_virial(VirialTarget target) {
-  return target != VirialTarget::none;
-}
-
-constexpr bool virial_targets_neighbor(VirialTarget target) {
-  return target == VirialTarget::neighbor_atom ||
-         target == VirialTarget::center_and_neighbor_float_sink;
-}
 
 #if defined(__CUDACC__)
 __device__ __forceinline__ int scheduled_atom_index(
@@ -232,11 +215,6 @@ void stage_batch_on_device(
     DeviceWorkspace& workspace,
     const int* spin_type_active = nullptr);
 
-void stage_lammps_external_neighbors_on_device(
-    const NepaLammpsNeighborInput& input,
-    const ModelProtocol& protocol,
-    DeviceWorkspace& workspace);
-
 struct LammpsDeviceNeighborCache {
   uint64_t build_id = 0;
   int nlocal = 0;
@@ -257,13 +235,14 @@ struct LammpsDeviceNeighborCache {
   bool valid = false;
 
   int* cand_counts = nullptr;
-  int* cand_slot_major = nullptr;
+  int* cand_row_major = nullptr;
   int* max_cand_device = nullptr;
   int* host_overflow_pinned = nullptr;
   cudaEvent_t type_check_event = nullptr;
   std::size_t atom_capacity = 0;
   int cand_capacity = 0;
   int cached_max_cand = 0;
+  bool type_schedule_ready = false;
 
   LammpsDeviceNeighborCache() = default;
   ~LammpsDeviceNeighborCache();
@@ -278,11 +257,10 @@ struct LammpsDeviceNeighborCache {
       cudaStream_t stream = nullptr);
 };
 
-void stage_lammps_device_neighbors_on_device(
+NeighborRowBounds stage_lammps_device_neighbors_on_device(
     const NepaLammpsDeviceNeighborInput& input,
     const ModelProtocol& protocol,
     DeviceWorkspace& workspace,
-    bool check_overflow = true,
     const int* spin_type_active = nullptr,
     cudaStream_t stream = nullptr,
     LammpsDeviceNeighborCache* cache = nullptr,
@@ -292,7 +270,7 @@ void stage_lammps_device_neighbors_on_device(
 // Callers must rebuild with a larger workspace before consuming the lists.
 struct NeighborCapacityExceeded : std::runtime_error {
   NeighborCapacityExceeded(int radial, int angular)
-      : std::runtime_error("internal neighbor list exceeded CUDA workspace capacity"),
+      : std::runtime_error("neighbor list exceeded CUDA workspace capacity"),
         radial(radial), angular(angular) {}
 
   int radial;
@@ -400,9 +378,8 @@ void accumulate_lammps_radial_forces_on_device(
     const DeviceModel& model,
     DeviceWorkspace& workspace,
     VirialTarget virial_target,
+    bool include_zbl,
     bool accumulate_zbl_energy,
-    bool defer_to_spin = false,
-    bool clear_outputs = true,
     cudaStream_t stream = nullptr);
 
 void accumulate_radial_and_zbl_forces_on_device(
